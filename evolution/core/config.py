@@ -35,6 +35,15 @@ class EvolutionConfig:
     # artifact must beat the baseline by to earn a growth waiver.
     growth_waiver_min_improvement: float = 0.03
 
+    # Compactness pressure on the GEPA objective (esc-20260803-041142-7c0d).
+    # GEPA's metric score is reduced by ``compactness_weight * excess_growth``
+    # when a candidate's body grows past ``max_prompt_growth`` (soft cap)
+    # relative to the baseline body. This steers the optimizer away from
+    # bloated variants that the growth_limit gate would reject anyway
+    # (gmail-monitor: +259.3% body growth tripped the +100% hard cap twice).
+    # 0 disables the penalty entirely (pre-fix behavior).
+    compactness_weight: float = 0.15
+
     # Random seed for reproducibility
     random_seed: int = 42
 

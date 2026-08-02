@@ -132,6 +132,33 @@ def estimate_improvement(
     avg_evolved = sum(evolved_scores) / max(1, len(evolved_scores))
     return avg_evolved - avg_baseline
 
+
+def compactness_penalty(
+    candidate_len: int,
+    baseline_len: int,
+    max_growth: float,
+    weight: float,
+) -> float:
+    """Growth-based penalty for the GEPA objective (esc-20260803-041142-7c0d).
+
+    GEPA maximizes the metric; without compactness pressure it happily
+    proposes bloated skill bodies (+259% in gmail-monitor) that the
+    growth_limit constraint gate then rejects after the whole run. This
+    penalty subtracts ``weight * (growth - max_growth)`` from the metric
+    score when the candidate body grows past the soft cap, so the optimizer
+    is steered toward compact variants that actually pass the gate.
+
+    Returns 0 when the candidate is at or under the soft cap (or inputs are
+    degenerate) — i.e. the pre-fix score is unchanged.
+    """
+    if weight <= 0 or candidate_len <= baseline_len or baseline_len <= 0:
+        return 0.0
+    growth = (candidate_len - baseline_len) / baseline_len
+    excess = growth - max_growth
+    if excess <= 0:
+        return 0.0
+    return min(1.0, weight * excess)
+
 # ── Timeout budget (t_316c92c4) ──────────────────────────────────────────
 # The cron harness wraps evolution in `gtimeout 480` (cron-evolve.sh) and
 # SIGKILLs the process on expiry — any progress is lost. To fit inside that
@@ -456,7 +483,21 @@ def evolve(
 
     # GEPA requires 5-arg metric: (gold, pred, trace, pred_name, pred_trace)
     def gepa_metric(gold, pred, trace=None, pred_name=None, pred_trace=None):
-        return skill_fitness_metric(gold, pred, trace)
+        score = skill_fitness_metric(gold, pred, trace)
+        # Compactness pressure (esc-20260803-041142-7c0d): penalize candidates
+        # whose body grows past the soft cap so GEPA stops proposing bloated
+        # variants that the growth_limit gate would reject anyway (gmail-monitor
+        # +259.3% growth tripped the +100% hard cap twice). The live candidate
+        # body rides on the prediction (SkillModule.forward attaches
+        # pred.skill_text); the baseline body is captured in the closure.
+        candidate_len = len(getattr(pred, "skill_text", "") or "")
+        score -= compactness_penalty(
+            candidate_len,
+            len(skill["body"]),
+            config.max_prompt_growth,
+            config.compactness_weight,
+        )
+        return max(0.0, score)
 
     try:
         optimizer = dspy.GEPA(

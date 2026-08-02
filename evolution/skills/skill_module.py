@@ -84,34 +84,51 @@ def find_skill(skill_name: str, hermes_agent_path: Path) -> Optional[Path]:
 class SkillModule(dspy.Module):
     """A DSPy module that wraps a skill file for optimization.
 
-    The skill text (body) is the parameter that GEPA optimizes.
-    On each forward pass, the module:
-    1. Uses the skill text as instructions
-    2. Processes the task input
-    3. Returns the agent's response
+    The skill text is injected into the predictor's *signature instructions*
+    — making it a DSPy-optimizable parameter that GEPA/MIPROv2 can mutate
+    during compilation. After evolution, the optimized instructions are
+    extracted as the evolved skill body.
+
+    Previously, skill_text was stored as a plain Python attribute, so
+    GEPA never touched it — all evolved files were MD5-identical to
+    their baselines. Fix: seed ``predictor.predict.signature.instructions``
+    with the skill body, then read it back after compilation.
     """
 
     class TaskWithSkill(dspy.Signature):
-        """Complete a task following the provided skill instructions.
-
-        You are an AI agent following specific skill instructions to complete a task.
-        Read the skill instructions carefully and follow the procedure described.
-        """
-        skill_instructions: str = dspy.InputField(desc="The skill instructions to follow")
+        """{skill_text}"""
         task_input: str = dspy.InputField(desc="The task to complete")
         output: str = dspy.OutputField(desc="Your response following the skill instructions")
 
     def __init__(self, skill_text: str):
         super().__init__()
-        self.skill_text = skill_text
         self.predictor = dspy.ChainOfThought(self.TaskWithSkill)
+        # Seed the predictor's signature instructions with the skill body.
+        # This makes every word of the skill an optimizable DSPy parameter
+        # that GEPA can mutate via its reflection/optimization loop.
+        self.predictor.predict.signature.instructions = skill_text
 
     def forward(self, task_input: str) -> dspy.Prediction:
-        result = self.predictor(
-            skill_instructions=self.skill_text,
-            task_input=task_input,
-        )
-        return dspy.Prediction(output=result.output)
+        # skill_text is baked into predictor instructions; no need to
+        # pass it as an input field.
+        result = self.predictor(task_input=task_input)
+        prediction = dspy.Prediction(output=result.output)
+        # Expose the current (possibly evolved) body to the metric so the
+        # compactness penalty can measure growth vs baseline
+        # (esc-20260803-041142-7c0d). GEPA's main eval path calls the metric
+        # as metric(example, prediction), so the live body must ride on the
+        # prediction itself — the trace is not available there.
+        prediction.skill_text = self.skill_text
+        return prediction
+
+    @property
+    def skill_text(self) -> str:
+        """Return the current (possibly evolved) skill text.
+
+        After GEPA compilation, the predictor's signature instructions
+        contain the evolved skill body.
+        """
+        return self.predictor.predict.signature.instructions
 
 
 def reassemble_skill(frontmatter: str, evolved_body: str) -> str:
