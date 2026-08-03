@@ -85,6 +85,34 @@ class EvalDataset:
             for ex in data
         ]
 
+    @classmethod
+    def load_or_generate(
+        cls,
+        path: Path,
+        generator_fn,
+        seed: int = 42,
+    ) -> "EvalDataset":
+        """Load existing frozen holdout set, or generate + persist it.
+
+        This is the key function for reproducibility: once a holdout set
+        is generated and saved, all subsequent evolution cycles on the
+        same skill use the *identical* holdout.  Cross-cycle score
+        comparisons are therefore valid.
+
+        Args:
+            path: Directory where split JSONL files are stored/loaded.
+            generator_fn: Callable() -> EvalDataset, called only when
+                no existing dataset is found.
+            seed: Random seed — unused on load, passed through during gen.
+        """
+        existing = cls.load(path)
+        if existing.all_examples:
+            return existing
+
+        dataset = generator_fn()
+        dataset.save(path)
+        return dataset
+
 
 class SyntheticDatasetBuilder:
     """Generate evaluation datasets using a strong LLM.
@@ -112,18 +140,51 @@ class SyntheticDatasetBuilder:
         self.config = config
         self.generator = dspy.ChainOfThought(self.GenerateTestCases)
 
+    def compute_scaled_size(
+        self,
+        artifact_text: str,
+        num_cases: Optional[int] = None,
+    ) -> int:
+        """Scale dataset size proportionally to skill text length.
+
+        Formula:
+          base_eval_dataset_size + (chars / 5_000) * dataset_size_per_10k_chars
+        Clamped to [base_eval_dataset_size, max_eval_dataset_size].
+        Threshold lowered from 10K to 5K chars (fix #3 for web-research
+        regression: 18K-char skill grew 2.3x but got same 20-example dataset
+        under the old threshold).
+
+        When ``num_cases`` is explicitly provided it is returned as-is.
+        """
+        if num_cases is not None:
+            return num_cases
+
+        cfg = self.config
+        char_count = len(artifact_text)
+        scaled = cfg.base_eval_dataset_size + (char_count // 5_000) * cfg.dataset_size_per_10k_chars
+        return min(cfg.max_eval_dataset_size, max(cfg.base_eval_dataset_size, scaled))
+
     def generate(
         self,
         artifact_text: str,
         artifact_type: str = "skill",
         num_cases: Optional[int] = None,
+        seed: Optional[int] = None,
     ) -> EvalDataset:
-        """Generate a full eval dataset with train/val/holdout splits."""
+        """Generate a full eval dataset with train/val/holdout splits.
 
-        n = num_cases or self.config.eval_dataset_size
+        Args:
+            artifact_text: The skill/tool content to generate test cases for.
+            artifact_type: Type of artifact ('skill', 'tool_description', ...).
+            num_cases: Explicit count (None = auto-scale by skill size).
+            seed: Random seed for deterministic shuffling (None = use config seed).
+        """
+
+        n = self.compute_scaled_size(artifact_text, num_cases)
+        rng = random.Random(seed if seed is not None else self.config.random_seed)
 
         # Configure DSPy to use the judge model for generation
-        lm = dspy.LM(self.config.judge_model)
+        lm = dspy.LM(self.config.judge_model, temperature=self.config.eval_temperature)
 
         with dspy.context(lm=lm):
             result = self.generator(
@@ -156,8 +217,8 @@ class SyntheticDatasetBuilder:
             if c.get("task_input") and c.get("expected_behavior")
         ]
 
-        # Shuffle and split
-        random.shuffle(examples)
+        # Shuffle and split with deterministic seed
+        rng.shuffle(examples)
         n_total = len(examples)
         n_train = max(1, int(n_total * self.config.train_ratio))
         n_val = max(1, int(n_total * self.config.val_ratio))
@@ -173,8 +234,13 @@ class GoldenDatasetLoader:
     """Load hand-curated evaluation datasets from JSONL files."""
 
     @staticmethod
-    def load(path: Path) -> EvalDataset:
-        """Load a golden dataset. If no splits exist, auto-split the single file."""
+    def load(path: Path, seed: int = 42) -> EvalDataset:
+        """Load a golden dataset. If no splits exist, auto-split the single file.
+
+        Args:
+            path: Directory containing split JSONL files, or a single JSONL file.
+            seed: Random seed for deterministic auto-splitting.
+        """
         if (path / "train.jsonl").exists():
             return EvalDataset.load(path)
 
@@ -189,7 +255,8 @@ class GoldenDatasetLoader:
                 if line.strip():
                     examples.append(EvalExample.from_dict(json.loads(line)))
 
-        random.shuffle(examples)
+        rng = random.Random(seed)
+        rng.shuffle(examples)
         n = len(examples)
         n_train = max(1, int(n * 0.5))
         n_val = max(1, int(n * 0.25))

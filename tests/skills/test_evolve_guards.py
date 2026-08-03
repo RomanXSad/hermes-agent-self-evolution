@@ -128,6 +128,24 @@ class TestEstimateImprovement:
         estimate_improvement(baseline, evolved, examples, metric, samples=1, max_examples=2)
         assert calls["n"] == 4  # 2 examples x 2 programs
 
+    def test_default_measures_full_valset(self):
+        # t_58d11de6 (P4): the waiver estimate must NOT default to a first-N
+        # prefix — the valset is category-ordered, so the first 12 of 23
+        # examples under-measured the Aug 4 web-research candidate (GEPA's
+        # full-23 measurement +0.007 vs the harness first-12 -0.017 disagreed
+        # in sign). Default (max_examples=None) = every example scored.
+        examples = [FakeExample(f"task{i}") for i in range(5)]
+        baseline = FakeModule(output="base")
+        evolved = FakeModule(output="evo")
+        calls = {"n": 0}
+
+        def metric(ex, pred):
+            calls["n"] += 1
+            return 0.5
+
+        estimate_improvement(baseline, evolved, examples, metric, samples=1)
+        assert calls["n"] == 10  # all 5 examples x 2 programs
+
     def test_no_regression(self):
         examples = [FakeExample()] * 2
         baseline = FakeModule(output="base")

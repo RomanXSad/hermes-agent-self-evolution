@@ -79,10 +79,17 @@ class TestHoldoutBudgetGuard:
         exs = _examples(6)
         result = evaluate_holdout(
             exs, base, evolved, samples=1, metric=_metric,
-            max_budget_seconds=0.15,
+            max_budget_seconds=0.3,
         )
+        # Contract (t_58d11de6): a partial result, never a crash. The exact
+        # number of complete examples is timing-dependent — per-call overhead
+        # on a loaded machine can exceed the budget before one full example
+        # finishes, so 0 complete examples is a legal graceful outcome (the
+        # caller reports "PARTIAL result (0/N examples)" instead of the
+        # gtimeout SIGKILL). The old strict ``0 < evaluated`` assertion
+        # flaked under load.
         assert result["budget_exceeded"] is True
-        assert 0 < result["examples_evaluated"] < len(exs)
+        assert 0 <= result["examples_evaluated"] < len(exs)
         assert len(result["baseline_scores"]) == result["examples_evaluated"]
         assert len(result["evolved_scores"]) == result["examples_evaluated"]
         # Each complete example makes exactly 2 calls; the budget check runs

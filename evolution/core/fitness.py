@@ -2,13 +2,100 @@
 
 Uses LLM-as-judge with rubrics to score agent outputs.
 Supports length penalties and multi-dimensional scoring.
+
+The main scoring metric (skill_fitness_metric) uses embedding similarity
+(sentence-transformers) when available, with keyword-overlap fallback.
 """
 
 import dspy
 from dataclasses import dataclass
 from typing import Optional
 
+from rich.console import Console
+
 from evolution.core.config import EvolutionConfig
+
+
+console = Console()
+
+# ── Optional embedding-based scorer ──────────────────────────────────────
+_EMBEDDING_SCORER = None  # Lazy singleton
+_EMBEDDING_FALLBACK_WARNED = False  # Warn once per process, then stay quiet
+
+
+def _warn_embedding_fallback() -> None:
+    """Emit a one-time prominent warning when the embedding scorer is absent.
+
+    Root cause (t_58d11de6, web-research 2026-08-04): the metric's embedding
+    branch silently fell back to keyword overlap on every run because the
+    eval python has no torch/sentence-transformers — so GEPA optimized a
+    verbosity-rewarding metric while the code "intended" embeddings, with no
+    observability. A run must never silently optimize the fallback again.
+    """
+    global _EMBEDDING_FALLBACK_WARNED
+    if _EMBEDDING_FALLBACK_WARNED:
+        return
+    _EMBEDDING_FALLBACK_WARNED = True
+    console.print(
+        "[yellow]⚠ sentence-transformers unavailable — skill_fitness_metric is "
+        "using the KEYWORD-OVERLAP fallback (verbosity-rewarding), not the "
+        "intended embedding metric. Install torch + sentence-transformers "
+        "into the eval python (HERMES_PYTHON) or accept fallback scoring "
+        "(web-research root cause 2026-08-04).[/yellow]"
+    )
+
+
+def embedding_scorer_available() -> bool:
+    """True when the sentence-transformers embedding scorer can be loaded."""
+    return _get_embedding_scorer() is not None
+
+
+def _get_embedding_scorer():
+    """Return the EmbeddingScorer singleton (lazy init).
+
+    Returns None if sentence-transformers is not installed.
+    """
+    global _EMBEDDING_SCORER
+    if _EMBEDDING_SCORER is not None:
+        return _EMBEDDING_SCORER
+    try:
+        from sentence_transformers import SentenceTransformer
+        import numpy as np
+        model = SentenceTransformer("all-MiniLM-L6-v2", device="cpu")
+        _EMBEDDING_SCORER = {"model": model, "np": np}
+        return _EMBEDDING_SCORER
+    except ImportError:
+        return None
+
+
+def _embedding_similarity(expected: str, actual: str) -> float:
+    """Compute cosine similarity between expected and actual embeddings.
+
+    Returns 0.0-1.0 float.  Returns 0.0 if sentence-transformers is
+    unavailable or either string is empty.
+    """
+    scorer = _get_embedding_scorer()
+    if scorer is None:
+        return 0.0  # Caller must fall back
+    if not expected.strip() or not actual.strip():
+        return 0.0
+    model = scorer["model"]
+    np = scorer["np"]
+    emb = model.encode([expected, actual], normalize_embeddings=True)
+    cos_sim = float(np.dot(emb[0], emb[1]))
+    return max(0.0, min(1.0, cos_sim))
+
+
+def _keyword_overlap(expected: str, actual: str) -> float:
+    """Simple keyword overlap score — fast proxy when embeddings unavailable."""
+    expected_lower = expected.lower()
+    actual_lower = actual.lower()
+    expected_words = set(expected_lower.split())
+    actual_words = set(actual_lower.split())
+    if not expected_words:
+        return 0.5
+    overlap = len(expected_words & actual_words) / len(expected_words)
+    return 0.3 + (0.7 * overlap)
 
 
 @dataclass
@@ -104,11 +191,38 @@ class LLMJudge:
         )
 
 
+def _verbosity_penalty(agent_output: str, expected: str) -> float:
+    """Cost for outputs much longer than the expected behavior (P2, t_58d11de6).
+
+    Root cause (web-research 2026-08-04): both scoring branches reward
+    verbosity — keyword overlap rises as a longer output recites more
+    expected keywords, and the embedding branch adds a length bonus up to
+    2x the expected length — so GEPA grew the skill body (+56.5%) to make
+    outputs longer and score higher, with no cost for the bloat. This
+    reuses the ``length_penalty`` ramp from ``DSPyFitnessScorer.score``
+    (penalty ramps once output length exceeds ~100% of expected, capped at
+    0.3): outputs at or under the expected length are free, longer outputs
+    lose up to 0.3. Returns 0 for degenerate inputs.
+    """
+    expected_len = len(expected.strip())
+    if expected_len <= 0:
+        return 0.0
+    ratio = len(agent_output.strip()) / expected_len
+    if ratio <= 1.0:
+        return 0.0
+    return min(0.3, (ratio - 1.0) * 1.5)
+
+
 def skill_fitness_metric(example: dspy.Example, prediction: dspy.Prediction, trace=None) -> float:
     """DSPy-compatible metric function for skill optimization.
 
     This is what gets passed to dspy.GEPA(metric=...).
     Returns a float 0-1 score.
+
+    Uses embedding similarity (sentence-transformers) when available,
+    falling back to keyword overlap for speed. Both branches subtract a
+    verbosity cost (see _verbosity_penalty) so longer-than-expected outputs
+    are never rewarded (web-research root cause 2026-08-04).
     """
     # The prediction should have an 'output' field with the agent's response
     agent_output = getattr(prediction, "output", "") or ""
@@ -118,22 +232,22 @@ def skill_fitness_metric(example: dspy.Example, prediction: dspy.Prediction, tra
     if not agent_output.strip():
         return 0.0
 
-    # Quick heuristic scoring (for speed during optimization)
-    # Full LLM-as-judge scoring is expensive — use it selectively
-    score = 0.5  # Base score for non-empty output
+    verbosity_penalty = _verbosity_penalty(agent_output, expected)
 
-    # Check if key phrases from expected behavior appear
-    expected_lower = expected.lower()
-    output_lower = agent_output.lower()
+    # Try embedding similarity first — captures semantic quality
+    emb_score = _embedding_similarity(expected, agent_output)
+    if emb_score > 0.0:
+        # Blend: 70% embedding similarity + 30% length-aware base
+        # The base component rewards non-empty, non-trivial output
+        length_ratio = min(1.0, len(agent_output.strip()) / max(1, len(expected.strip()) * 2))
+        base = 0.7 * emb_score + 0.3 * (0.3 + 0.7 * length_ratio)
+        return max(0.0, min(1.0, base - verbosity_penalty))
 
-    # Simple keyword overlap as a fast proxy
-    expected_words = set(expected_lower.split())
-    output_words = set(output_lower.split())
-    if expected_words:
-        overlap = len(expected_words & output_words) / len(expected_words)
-        score = 0.3 + (0.7 * overlap)
-
-    return min(1.0, max(0.0, score))
+    # Fallback: quick keyword overlap (for speed during optimization)
+    if _get_embedding_scorer() is None:
+        _warn_embedding_fallback()
+    overlap = _keyword_overlap(expected, agent_output)
+    return max(0.0, min(1.0, overlap - verbosity_penalty))
 
 
 def _parse_score(value) -> float:

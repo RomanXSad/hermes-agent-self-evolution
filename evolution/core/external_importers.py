@@ -9,7 +9,7 @@ already use.
 Supported sources:
   - Claude Code (~/.claude/history.jsonl) — user inputs only
   - GitHub Copilot (~/.copilot/session-state/*/events.jsonl) — full conversations
-  - Hermes Agent (~/.hermes/sessions/*.json) — user + assistant + tool context
+  - Hermes Agent (~/.hermes/state.db SQLite, with JSON fallback) — user + assistant + tool context
 
 Usage as standalone CLI:
     python -m evolution.core.external_importers \\
@@ -23,8 +23,10 @@ Usage from evolve_skill.py:
 """
 
 import json
+import os
 import re
 import random
+import sqlite3
 from pathlib import Path
 from typing import Optional
 
@@ -332,12 +334,14 @@ def _parse_copilot_events(
 
 
 class HermesSessionImporter:
-    """Import conversations from Hermes Agent session files.
+    """Import conversations from Hermes Agent session storage.
 
-    Hermes stores session transcripts as JSON files in ~/.hermes/sessions/.
-    Each file contains an OpenAI-format message list with user, assistant,
-    and tool messages — providing richer signal than Claude Code (user-only)
-    or Copilot (user+assistant without tool context).
+    Primary source: Hermes SQLite state.db (~/.hermes/state.db).
+    Fallback: legacy JSON session files in ~/.hermes/sessions/*.json.
+
+    The SQLite DB stores messages with user, assistant, and tool roles,
+    providing richer signal than Claude Code (user-only) or Copilot
+    (user+assistant without tool context).
 
     This mines user messages paired with the assistant's final response,
     giving the LLM judge both the task and how it was actually handled.
@@ -346,8 +350,16 @@ class HermesSessionImporter:
     SESSION_DIR = Path.home() / ".hermes" / "sessions"
 
     @staticmethod
+    def _hermes_home() -> Path:
+        """Return the Hermes home directory, respecting HERMES_HOME env var."""
+        env = os.environ.get("HERMES_HOME", "").strip()
+        return Path(env) if env else Path.home() / ".hermes"
+
+    @staticmethod
     def extract_messages(limit: int = 0) -> list[dict]:
-        """Read user/assistant pairs from Hermes session files.
+        """Read user/assistant pairs from Hermes session storage.
+
+        Tries SQLite state.db first; falls back to JSON session files.
 
         Args:
             limit: Maximum messages to return (0 = no limit).
@@ -356,15 +368,159 @@ class HermesSessionImporter:
             List of dicts with keys: source, task_input, assistant_response,
             session_id.
         """
+        # Try SQLite state.db first
+        messages = HermesSessionImporter._extract_from_sqlite(limit)
+        if messages is not None:
+            return messages
+
+        # Fallback: JSON session files
+        messages = HermesSessionImporter._extract_from_json(limit)
+        if messages:
+            return messages
+
+        # Both sources empty — suggest session recording
+        console.print(
+            "[yellow]Hermes session storage is empty or unavailable. "
+            "Ensure Hermes is recording sessions (check HerMes session recording is enabled "
+            "via config or HERMES_RECORD_SESSIONS env var).[/yellow]"
+        )
+        return []
+
+    @staticmethod
+    def _resolve_state_db() -> Path:
+        """Resolve the Hermes state.db path, respecting HERMES_HOME."""
+        hermes_home = HermesSessionImporter._hermes_home()
+        return hermes_home / "state.db"
+
+    @staticmethod
+    def _extract_from_sqlite(limit: int = 0) -> Optional[list[dict]]:
+        """Extract messages from Hermes SQLite state.db.
+
+        Returns:
+            List of message dicts, or None if the DB is unavailable
+            (doesn't exist, empty, or locked), triggering fallback.
+        """
+        db_path = HermesSessionImporter._resolve_state_db()
+
+        if not db_path.exists() or db_path.stat().st_size == 0:
+            return None
+
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            conn.row_factory = sqlite3.Row
+        except (sqlite3.OperationalError, sqlite3.DatabaseError) as e:
+            console.print(f"[dim]SQLite state.db unavailable: {e}[/dim]")
+            return None
+
+        try:
+            # Verify the DB has the expected schema
+            cursor = conn.execute(
+                "SELECT name FROM sqlite_master WHERE tbl_name = 'messages'"
+            )
+            if not cursor.fetchone():
+                conn.close()
+                return None
+
+            messages = []
+
+            # Fetch sessions with messages, newest first
+            cursor = conn.execute(
+                """SELECT id, source, model, started_at
+                   FROM sessions
+                   WHERE message_count > 0
+                   ORDER BY started_at DESC
+                   LIMIT 5000"""
+            )
+            sessions = cursor.fetchall()
+
+            if not sessions:
+                conn.close()
+                return None
+
+            for session in sessions:
+                session_id = session["id"]
+
+                # Fetch all active messages for this session in order
+                msg_cursor = conn.execute(
+                    """SELECT role, content, timestamp
+                       FROM messages
+                       WHERE session_id = ? AND active = 1
+                       ORDER BY id ASC""",
+                    (session_id,),
+                )
+                msg_list = msg_cursor.fetchall()
+
+                if not msg_list:
+                    continue
+
+                # Pair each user message with the next assistant response
+                for i in range(len(msg_list)):
+                    if msg_list[i]["role"] != "user":
+                        continue
+                    user_text = msg_list[i]["content"] or ""
+                    if len(user_text) < 10:
+                        continue
+                    if _contains_secret(user_text):
+                        continue
+
+                    # Find the next assistant response
+                    assistant_text = ""
+                    for j in range(i + 1, len(msg_list)):
+                        if msg_list[j]["role"] == "assistant":
+                            content = msg_list[j]["content"] or ""
+                            if content:
+                                assistant_text = content
+                                break
+                        elif msg_list[j]["role"] == "user":
+                            break  # next user turn, no assistant response
+
+                    if assistant_text and _contains_secret(assistant_text):
+                        continue
+
+                    messages.append({
+                        "source": "hermes",
+                        "task_input": user_text,
+                        "assistant_response": assistant_text,
+                        "session_id": session_id,
+                    })
+
+                    if limit and len(messages) >= limit:
+                        conn.close()
+                        return messages
+
+            conn.close()
+            return messages
+
+        except sqlite3.DatabaseError as e:
+            console.print(f"[dim]Error reading SQLite state.db: {e}[/dim]")
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return None
+
+    @staticmethod
+    def _extract_from_json(limit: int = 0) -> list[dict]:
+        """Fallback: extract messages from legacy JSON session files.
+
+        Args:
+            limit: Maximum messages to return (0 = no limit).
+
+        Returns:
+            List of message dicts.
+        """
         if not HermesSessionImporter.SESSION_DIR.exists():
             return []
 
         messages = []
         session_files = sorted(
-            HermesSessionImporter.SESSION_DIR.glob("*.json"),
+            HermesSessionImporter.SESSION_DIR.glob("session_*.json"),
             key=lambda p: p.stat().st_mtime,
             reverse=True,  # newest first
         )
+
+        if not session_files:
+            return []
 
         for session_file in session_files:
             try:

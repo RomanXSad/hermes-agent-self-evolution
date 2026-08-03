@@ -36,13 +36,34 @@ class EvolutionConfig:
     growth_waiver_min_improvement: float = 0.03
 
     # Compactness pressure on the GEPA objective (esc-20260803-041142-7c0d).
-    # GEPA's metric score is reduced by ``compactness_weight * excess_growth``
-    # when a candidate's body grows past ``max_prompt_growth`` (soft cap)
-    # relative to the baseline body. This steers the optimizer away from
-    # bloated variants that the growth_limit gate would reject anyway
-    # (gmail-monitor: +259.3% body growth tripped the +100% hard cap twice).
+    # GEPA's metric score is reduced by ``compactness_weight * growth`` when
+    # a candidate's body grows past ``max_prompt_growth`` (soft cap) relative
+    # to the baseline body (see compactness_penalty in evolve_skill.py for
+    # the exact formula). This steers the optimizer away from bloated
+    # variants that the growth_limit gate would reject anyway (gmail-monitor:
+    # +259.3% body growth tripped the +100% hard cap twice).
     # 0 disables the penalty entirely (pre-fix behavior).
+    # Basis (t_58d11de6, web-research 2026-08-04 root cause): the earlier
+    # EXCESS-based formula (weight * (growth - soft_cap)) was structurally
+    # too weak in the +50-100% band — at C3's 0.06 a +56.5% candidate lost
+    # 0.0039 (at 0.15: 0.0097), both below the +0.011 raw score the added
+    # content bought, so GEPA selected the bloated candidate the gate then
+    # rejected. With TOTAL-growth basis at 0.15, +56.5% costs 0.085 (~8x the
+    # raw gain) and gmail-monitor +259% costs 0.389 (< 1.0). Sub-cap growth
+    # is still free. The hard growth_limit gate remains the final arbiter.
     compactness_weight: float = 0.15
+
+    # Section-coverage anchor penalty on the GEPA objective (design C2,
+    # t_ad534cdc). Fallback structural-drift guard: each baseline markdown
+    # section header missing from the candidate body costs
+    # ``section_anchor_weight`` in the GEPA metric, capped at
+    # ``section_anchor_max_penalty``. The semantic metric only sees OUTPUT
+    # similarity, so without this a candidate can silently drop a section
+    # (gmail-monitor's send-email) and still score well when the valset lacks
+    # examples exercising it — the zero-diff baseline replay failure mode
+    # (t_d4123480). 0 disables the guard entirely.
+    section_anchor_weight: float = 0.05
+    section_anchor_max_penalty: float = 0.25
 
     # Random seed for reproducibility
     random_seed: int = 42

@@ -19,6 +19,10 @@ datasets/**/*.json
 snapshots/
 *.pkl
 
+# Run artifacts (generated per-run, never committed; tests that need a
+# baseline fixture from output/ skip when it is absent)
+output/
+
 # IDE
 .idea/
 .vscode/

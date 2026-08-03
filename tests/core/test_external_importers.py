@@ -468,6 +468,22 @@ class TestCopilotHelpers:
 
 
 class TestHermesSessionImporter:
+    @pytest.fixture(autouse=True)
+    def _no_live_state_db(self, tmp_path, monkeypatch):
+        """Keep the SQLite-first importer hermetic (t_58d11de6).
+
+        The uncommitted SQLite reader (_extract_from_sqlite) checks the real
+        ~/.hermes/state.db BEFORE the JSON fallback these tests exercise, so
+        on a dev machine with live sessions every test leaked 100+ real
+        messages despite patching SESSION_DIR. Point _resolve_state_db at a
+        nonexistent file so extract_messages falls through to the patched
+        SESSION_DIR JSON path.
+        """
+        monkeypatch.setattr(
+            HermesSessionImporter, "_resolve_state_db",
+            lambda: tmp_path / "missing-state.db",
+        )
+
     def test_parses_session_json(self, tmp_path):
         session = {
             "session_id": "test-session",
@@ -499,7 +515,7 @@ class TestHermesSessionImporter:
                 {"role": "assistant", "content": "Hello!"},
             ],
         }
-        (tmp_path / "s.json").write_text(json.dumps(session))
+        (tmp_path / "session_s.json").write_text(json.dumps(session))
 
         with patch.object(HermesSessionImporter, "SESSION_DIR", tmp_path):
             msgs = HermesSessionImporter.extract_messages()
@@ -512,7 +528,7 @@ class TestHermesSessionImporter:
                 {"role": "assistant", "content": "Done."},
             ],
         }
-        (tmp_path / "s.json").write_text(json.dumps(session))
+        (tmp_path / "session_s.json").write_text(json.dumps(session))
 
         with patch.object(HermesSessionImporter, "SESSION_DIR", tmp_path):
             msgs = HermesSessionImporter.extract_messages()
@@ -524,7 +540,7 @@ class TestHermesSessionImporter:
         assert msgs == []
 
     def test_handles_malformed_json(self, tmp_path):
-        (tmp_path / "bad.json").write_text("{not valid json")
+        (tmp_path / "session_bad.json").write_text("{not valid json")
 
         with patch.object(HermesSessionImporter, "SESSION_DIR", tmp_path):
             msgs = HermesSessionImporter.extract_messages()
@@ -536,7 +552,7 @@ class TestHermesSessionImporter:
                 {"role": "user", "content": "Do something interesting please"},
             ],
         }
-        (tmp_path / "s.json").write_text(json.dumps(session))
+        (tmp_path / "session_s.json").write_text(json.dumps(session))
 
         with patch.object(HermesSessionImporter, "SESSION_DIR", tmp_path):
             msgs = HermesSessionImporter.extract_messages()
@@ -549,7 +565,7 @@ class TestHermesSessionImporter:
                 {"role": "user", "content": f"Message number {i} with enough text"} for i in range(10)
             ],
         }
-        (tmp_path / "s.json").write_text(json.dumps(session))
+        (tmp_path / "session_s.json").write_text(json.dumps(session))
 
         with patch.object(HermesSessionImporter, "SESSION_DIR", tmp_path):
             msgs = HermesSessionImporter.extract_messages(limit=3)

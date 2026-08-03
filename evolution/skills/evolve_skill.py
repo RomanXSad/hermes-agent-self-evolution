@@ -8,6 +8,7 @@ Usage:
 import hashlib
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -109,21 +110,30 @@ def estimate_improvement(
     metric,
     lm=None,
     samples: int = 3,
-    max_examples: int = 12,
+    max_examples: Optional[int] = None,
 ) -> float:
     """Estimate (evolved − baseline) score delta on the valset.
 
     Used only when the growth gate trips, to decide whether the extra size
     buys material quality (see config.growth_waiver_min_improvement). Runs
-    with the same deterministic setup as the holdout eval. The example count
-    is capped (default 12) so the estimate stays inside the run's wall-clock
-    budget; calls are usually cache hits from the GEPA run in the recurring
-    deterministic case.
+    with the same deterministic setup as the holdout eval.
+
+    ``max_examples`` is None by default → the FULL valset is measured. It
+    used to default to the first 12 of 23 examples, but the valset is
+    ordered by category, so the first-N prefix systematically under-measured
+    candidates that add coverage for later categories — the Aug 4 web-
+    research candidate added sections for exactly the categories in the last
+    11 examples, so GEPA's full-23 measurement (+0.007) and the harness's
+    first-12 measurement (-0.017) disagreed in sign (t_58d11de6). The full
+    valset is cheap here: calls are usually dspy-cache hits from the GEPA
+    run in the recurring deterministic case. Pass an explicit int to cap
+    the example count (kept for callers with tight wall-clock budgets).
     """
+    selected = valset_examples if max_examples is None else valset_examples[:max_examples]
     baseline_scores, evolved_scores = run_holdout_evaluation(
         baseline_module,
         optimized_module,
-        valset_examples[:max_examples],
+        selected,
         metric,
         lm=lm,
         samples=samples,
@@ -144,9 +154,21 @@ def compactness_penalty(
     GEPA maximizes the metric; without compactness pressure it happily
     proposes bloated skill bodies (+259% in gmail-monitor) that the
     growth_limit constraint gate then rejects after the whole run. This
-    penalty subtracts ``weight * (growth - max_growth)`` from the metric
-    score when the candidate body grows past the soft cap, so the optimizer
-    is steered toward compact variants that actually pass the gate.
+    penalty subtracts ``weight * growth`` from the metric score when the
+    candidate body grows past the soft cap, so the optimizer is steered
+    toward compact variants that actually pass the gate.
+
+    Penalty basis (t_58d11de6, web-research 2026-08-04 root cause): the
+    original formula penalized only the EXCESS above the soft cap
+    (``weight * (growth - max_growth)``), which was structurally too weak in
+    the +50-100% band where web-research lands — a +56.5% candidate lost
+    only 0.0039 at weight 0.06 (and 0.0097 even at the original 0.15), less
+    than the +0.011 raw score GEPA gained from the added content, so the
+    optimizer still selected the bloated candidate and the gate rejected it
+    after the run. Penalizing TOTAL growth once the soft cap is crossed
+    makes +56.5% cost ``0.15 * 0.565 = 0.085`` (~8x the raw gain) so GEPA
+    rejects it internally, while sub-cap growth stays free (as before) and
+    the gmail-monitor +259% case stays at ``0.15 * 2.59 = 0.389`` (< 1.0).
 
     Returns 0 when the candidate is at or under the soft cap (or inputs are
     degenerate) — i.e. the pre-fix score is unchanged.
@@ -154,10 +176,110 @@ def compactness_penalty(
     if weight <= 0 or candidate_len <= baseline_len or baseline_len <= 0:
         return 0.0
     growth = (candidate_len - baseline_len) / baseline_len
-    excess = growth - max_growth
-    if excess <= 0:
+    if growth <= max_growth:
         return 0.0
-    return min(1.0, weight * excess)
+    return min(1.0, weight * growth)
+
+
+def _section_content_markers(body: str) -> set:
+    """Distinctive content markers of a section body.
+
+    These are the tokens whose presence in a candidate proves the section's
+    capability survives: backtick identifiers, script filenames, and home
+    paths (e.g. ``gmail-send.py``, ``~/.hermes/scripts``). Header text alone
+    is NOT a marker — GEPA legitimately rewords headers, and exact header
+    matching vetoed every candidate (all scored the max 0.25 penalty), even
+    ones whose raw embedding score beat baseline (t_ad534cdc run 3: 6/17
+    candidates beat baseline raw but ALL were rejected).
+    """
+    markers = set()
+    markers.update(re.findall(r"`([^`]+)`", body))       # `gmail-send.py`
+    markers.update(re.findall(r"[\w-]+\.py\b", body))    # gmail-send.py
+    markers.update(re.findall(r"~[\w./-]+", body))       # ~/.hermes/scripts
+    return {m for m in markers if len(m) >= 4}
+
+
+def _extract_sections(markdown_text: str) -> list:
+    """Split markdown into (header, body) section pairs."""
+    matches = list(re.finditer(r"^(#{1,4})\s+(.+?)\s*$", markdown_text, flags=re.MULTILINE))
+    if not matches:
+        return []
+    sections = []
+    for i, m in enumerate(matches):
+        header = m.group(0).strip()
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(markdown_text)
+        body = markdown_text[m.end():end].strip()
+        sections.append((header, body))
+    return sections
+
+
+def section_anchor_penalty(
+    baseline_text: str,
+    candidate_text: str,
+    weight: float = 0.05,
+    max_penalty: float = 0.25,
+) -> float:
+    """Section-coverage anchor penalty for the GEPA objective (design C2).
+
+    The semantic metric (skill_fitness_metric) only scores OUTPUT similarity,
+    so a candidate that silently drops a whole skill section — e.g. gmail-
+    monitor's \"Send an email\" (gmail-send.py) section — can still score well
+    whenever the valset has no examples exercising that section. That is the
+    exact failure mode behind the zero-diff baseline replay (t_d4123480):
+    GEPA's best candidate was a monitor-focused rewrite that dropped the
+    send-email section and scored below baseline only on the (send-email-less)
+    valset aggregate.
+
+    This anchor pins the candidate to the baseline's sections by CONTENT:
+    a section is "covered" when the candidate retains any of the section's
+    distinctive content markers (script names, paths, backtick identifiers).
+    A candidate that rewords/restructures headers but keeps the capability
+    is NOT penalized (verified t_ad534cdc run 3: iter1 had HIGHER raw
+    embedding score than baseline but exact-header matching vetoed it); a
+    candidate that drops the capability entirely (e.g. no gmail-send.py
+    anywhere) loses ``weight`` per missing section, capped at
+    ``max_penalty``. FALLBACK-ONLY by design — modest weight, so outright
+    deletion is costly without vetoing legitimate restructures.
+
+    Sections with NO extractable content markers (pure container headers
+    like ``## Usage``, or prose-only sections) are treated as covered by
+    definition: a rename is indistinguishable from deletion at the text
+    level, and penalizing renames is exactly the false positive C2 exists to
+    avoid (t_58d11de6 reconciled the impl with the design intent: a
+    marker-less header rename was being penalized 0.05, contradicting
+    "reworded headers are free"). Capability is proven by content markers,
+    so a section without any carries nothing to anchor.
+
+    The caller applies this per example; to keep the cost per-CANDIDATE
+    (``weight`` per missing section total, not per example) divide by the
+    number of examples the metric is summed over.
+
+    Returns 0 when every baseline section is still covered by the candidate
+    (or inputs are degenerate) — i.e. the pre-C2 score is unchanged.
+    """
+    if weight <= 0 or not baseline_text or not candidate_text:
+        return 0.0
+    sections = _extract_sections(baseline_text)
+    if not sections:
+        return 0.0
+    missing = 0
+    for header, body in sections:
+        markers = _section_content_markers(body)
+        if markers:
+            # Capability is proven by content: ANY surviving marker covers
+            # the section. If ALL distinctive markers are gone the
+            # capability is deleted even when a similar header remains —
+            # do not fall back to header matching here.
+            if any(m in candidate_text for m in markers):
+                continue
+            missing += 1
+            continue
+        # Marker-less section — nothing distinctive to anchor; renames and
+        # restructures are free (see docstring).
+        continue
+    if missing == 0:
+        return 0.0
+    return min(max_penalty, weight * missing)
 
 # ── Timeout budget (t_316c92c4) ──────────────────────────────────────────
 # The cron harness wraps evolution in `gtimeout 480` (cron-evolve.sh) and
@@ -166,7 +288,7 @@ def compactness_penalty(
 # (b) guard the holdout phase with an in-process wall-clock budget so it
 # degrades to a PARTIAL result instead of a kill, and (c) cache holdout
 # scores across runs so warm runs skip the 144-call holdout phase entirely.
-DEFAULT_MAX_BUDGET_SECONDS = 480  # must match cron-evolve.sh `gtimeout 480`
+DEFAULT_MAX_BUDGET_SECONDS = 600  # must match cron-evolve.sh `gtimeout 600`
 DEFAULT_LLM_TIMEOUT_SECONDS = 60  # per-attempt; litellm default is 600s
 DEFAULT_LLM_RETRIES = 2           # per-call; dspy default is 8
 
@@ -187,14 +309,22 @@ def make_lm(model: str) -> dspy.LM:
 
 
 def _holdout_cache_key(model: str, skill_hash: str, program: str,
-                       task_input: str, sample_idx: int) -> str:
+                       task_input: str, sample_idx: int,
+                       program_text: str = "") -> str:
     """Stable cache key for one holdout score.
 
-    Includes the skill-body hash so a skill-text change invalidates holdout
-    scores (same semantics as the ~/.dspy_cache key), and the model name so
-    switching eval models never reuses stale scores.
+    Includes the skill-body hash so a baseline change invalidates holdout
+    scores (same semantics as the ~/.dspy_cache key), the model name so
+    switching eval models never reuses stale scores, and the PROGRAM TEXT
+    hash so different evolved variants (or a revert to baseline) never
+    reuse scores computed for an earlier candidate. Without the program
+    text, the "evolved" label collided across candidates: gmail-monitor
+    run 20260801_071004 reported +0.065 improvement purely from a stale
+    cache entry of an earlier candidate while the saved evolved file was
+    byte-identical to baseline (has_diff=0).
     """
-    raw = f"{model}|{skill_hash}|{program}|{task_input}|{sample_idx}"
+    text_hash = hashlib.md5((program_text or "").encode("utf-8")).hexdigest()[:12]
+    raw = f"{model}|{skill_hash}|{program}|{text_hash}|{task_input}|{sample_idx}"
     return hashlib.md5(raw.encode("utf-8")).hexdigest()
 
 
@@ -240,6 +370,13 @@ def evaluate_holdout(
         return max_budget_seconds - (time.monotonic() - start)
 
     for ex in holdout_examples:
+        # Buffer this example's phase medians and commit BOTH only when the
+        # example completes. Appending the baseline as soon as its phase
+        # finishes is wrong: if the budget then expires at the start of the
+        # evolved phase, the baseline is in the list without its evolved
+        # partner — mismatched list lengths and a biased improvement
+        # estimate on the partial-result path (t_58d11de6).
+        example_results = {"baseline": None, "evolved": None}
         for program, module in (("baseline", baseline_module), ("evolved", optimized_module)):
             sample_scores = []
             for sample_i in range(samples):
@@ -261,13 +398,22 @@ def evaluate_holdout(
                 if key is not None:
                     score_cache[key] = sample_scores[-1]
             if budget_exceeded:
+                # Budget expired during THIS example (mid-sample or between
+                # the baseline and evolved phases): the example is
+                # INCOMPLETE, so neither phase's scores may be committed —
+                # appending only the baseline produced mismatched
+                # baseline/evolved list lengths (and a biased improvement
+                # estimate) on the partial-result path (t_58d11de6).
                 break
             # Median aggregation (smooths LLM stochasticity; baseline variance
             # was 5x larger than plausible improvements with 1 sample).
             sample_scores.sort()
-            results[program].append(sample_scores[len(sample_scores) // 2])
+            example_results[program] = sample_scores[len(sample_scores) // 2]
         if budget_exceeded:
             break
+        # Example fully complete: commit both phase medians atomically.
+        results["baseline"].append(example_results["baseline"])
+        results["evolved"].append(example_results["evolved"])
         evaluated += 1
 
     return {
@@ -490,13 +636,32 @@ def evolve(
         # +259.3% growth tripped the +100% hard cap twice). The live candidate
         # body rides on the prediction (SkillModule.forward attaches
         # pred.skill_text); the baseline body is captured in the closure.
-        candidate_len = len(getattr(pred, "skill_text", "") or "")
+        candidate_text = getattr(pred, "skill_text", "") or ""
+        candidate_len = len(candidate_text)
         score -= compactness_penalty(
             candidate_len,
             len(skill["body"]),
             config.max_prompt_growth,
             config.compactness_weight,
         )
+        # Section-coverage anchor (design C2, fallback-only): the semantic
+        # metric cannot see structural drift — a candidate that drops a
+        # baseline section (e.g. gmail-monitor's "Send an email") still scores
+        # well when the valset lacks examples exercising it. Anchor the
+        # candidate to the baseline's sections (content-matched, so reworded
+        # headers are NOT vetoed) so deletion is costly. The penalty is a
+        # per-CANDIDATE cost (weight per missing section, capped), so divide
+        # by the number of examples the metric is summed over — applying the
+        # raw value per example multiplied it by the valset size and vetoed
+        # every candidate (t_ad534cdc run 3: all 17 candidates scored the max
+        # 0.25 penalty per example despite 6/17 beating baseline raw).
+        n_val = max(1, len(valset))
+        score -= section_anchor_penalty(
+            skill["body"],
+            candidate_text,
+            config.section_anchor_weight,
+            config.section_anchor_max_penalty,
+        ) / n_val
         return max(0.0, score)
 
     try:
@@ -506,9 +671,20 @@ def evolve(
             max_full_evals=iterations,
         )
 
+        # Pass the FROZEN valset to GEPA. Without it GEPA warns "No valset
+        # provided; Using trainset as valset" and overfits its candidate
+        # selection to the train split — while the harness judges candidates
+        # on the valset (growth waiver) and holdout (deploy decision). That
+        # misalignment is what made gmail-monitor's outcome stochastic:
+        # GEPA kept proposing a monitor-focused rewrite that scored +0.058 on
+        # the trainset but -0.012 on the valset (it silently dropped the
+        # send-email section), so pass/fail flipped with the GEPA trajectory.
+        # Selecting on the same valset the harness measures keeps the
+        # optimizer's target and the guardrail's target consistent.
         optimized_module = optimizer.compile(
             baseline_module,
             trainset=trainset,
+            valset=valset,
         )
     except Exception as e:
         # Fall back to MIPROv2 if GEPA isn't available in this DSPy version
@@ -520,6 +696,7 @@ def evolve(
         optimized_module = optimizer.compile(
             baseline_module,
             trainset=trainset,
+            valset=valset,
         )
 
     elapsed = time.time() - start_time
@@ -680,9 +857,15 @@ def evolve(
             except (json.JSONDecodeError, OSError):
                 score_cache = {}
         skill_hash = hashlib.md5(skill["body"].encode("utf-8")).hexdigest()[:12]
+        # evolved_body is set in step 6 (GEPA output); the 8b baseline guard
+        # may revert it later, but the holdout measures exactly what ran.
+        evolved_program_text = str(evolved_body)
         cache_key_fn = lambda ex, program, sample_i: _holdout_cache_key(
             eval_model, skill_hash, program,
             getattr(ex, "task_input", "") or "", sample_i,
+            program_text=(
+                skill["body"] if program == "baseline" else evolved_program_text
+            ),
         )
 
         holdout_result = None
