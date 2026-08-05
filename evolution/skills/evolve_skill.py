@@ -281,6 +281,53 @@ def section_anchor_penalty(
         return 0.0
     return min(max_penalty, weight * missing)
 
+
+def gepa_penalty_deduction(
+    candidate_text: str,
+    baseline_body: str,
+    config: EvolutionConfig,
+    n_val: int,
+) -> float:
+    """Per-example GEPA metric deduction (compactness + section anchor), /n_val.
+
+    GEPA SUMS the metric over its valset/subsample (2-3 examples on
+    subsamples, the full valset on full evals), so a per-CANDIDATE cost must
+    be divided by the number of examples the sum runs over — applying it raw
+    per example multiplied it by n_val and vetoed every over-cap candidate
+    regardless of raw quality (gmail-monitor no-op runs 20260805_*: GEPA
+    proposed 17 candidates and rejected all 16 over-cap ones on the
+    compactness term alone; t_a9db0342). This is the same normalization the
+    section-anchor penalty got in t_ad534cdc; both penalties share one
+    divisor here so the summed cost over n_val examples equals the
+    per-candidate cost exactly once:
+
+        sum_i (compact + anchor) / n_val == compact + anchor
+
+    e.g. gmail-monitor cand 1 (+95.8% growth, run 20260805_120220):
+    compact = 0.15 * 0.958 = 0.1437 total on any subsample — the pre-fix
+    code subtracted 0.1437 PER example, i.e. 0.287-0.431 on 2-3-example
+    subsample sums, which is most/all of the observed rejection gaps
+    (0.39-0.72). Sub-cap candidates (growth <= max_prompt_growth) still pay
+    0 — the pre-fix score is unchanged for them.
+
+    Returns the deduction for ONE example (0 when the candidate is at or
+    under the soft cap and keeps every baseline section).
+    """
+    n = max(1, n_val)
+    compact = compactness_penalty(
+        len(candidate_text),
+        len(baseline_body),
+        config.max_prompt_growth,
+        config.compactness_weight,
+    )
+    anchor = section_anchor_penalty(
+        baseline_body,
+        candidate_text,
+        config.section_anchor_weight,
+        config.section_anchor_max_penalty,
+    )
+    return (compact + anchor) / n
+
 # ── Timeout budget (t_316c92c4) ──────────────────────────────────────────
 # The cron harness wraps evolution in `gtimeout 480` (cron-evolve.sh) and
 # SIGKILLs the process on expiry — any progress is lost. To fit inside that
@@ -630,38 +677,26 @@ def evolve(
     # GEPA requires 5-arg metric: (gold, pred, trace, pred_name, pred_trace)
     def gepa_metric(gold, pred, trace=None, pred_name=None, pred_trace=None):
         score = skill_fitness_metric(gold, pred, trace)
-        # Compactness pressure (esc-20260803-041142-7c0d): penalize candidates
-        # whose body grows past the soft cap so GEPA stops proposing bloated
-        # variants that the growth_limit gate would reject anyway (gmail-monitor
-        # +259.3% growth tripped the +100% hard cap twice). The live candidate
-        # body rides on the prediction (SkillModule.forward attaches
-        # pred.skill_text); the baseline body is captured in the closure.
+        # Compactness + section-anchor pressure (esc-20260803-041142-7c0d,
+        # t_ad534cdc, t_a9db0342): penalize candidates whose body grows past
+        # the soft cap (so GEPA stops proposing bloated variants that the
+        # growth_limit gate would reject anyway — gmail-monitor +259.3%
+        # growth tripped the +100% hard cap twice) and candidates that drop
+        # baseline sections (the semantic metric cannot see structural
+        # drift). The live candidate body rides on the prediction
+        # (SkillModule.forward attaches pred.skill_text); the baseline body
+        # is captured in the closure. BOTH penalties are per-CANDIDATE costs
+        # and GEPA SUMS the metric over its valset/subsample, so the helper
+        # divides by n_val — applying them raw per example multiplied them
+        # by the valset size and vetoed every candidate (t_a9db0342: 16/17
+        # gmail-monitor candidates; t_ad534cdc run 3: all 17).
         candidate_text = getattr(pred, "skill_text", "") or ""
-        candidate_len = len(candidate_text)
-        score -= compactness_penalty(
-            candidate_len,
-            len(skill["body"]),
-            config.max_prompt_growth,
-            config.compactness_weight,
-        )
-        # Section-coverage anchor (design C2, fallback-only): the semantic
-        # metric cannot see structural drift — a candidate that drops a
-        # baseline section (e.g. gmail-monitor's "Send an email") still scores
-        # well when the valset lacks examples exercising it. Anchor the
-        # candidate to the baseline's sections (content-matched, so reworded
-        # headers are NOT vetoed) so deletion is costly. The penalty is a
-        # per-CANDIDATE cost (weight per missing section, capped), so divide
-        # by the number of examples the metric is summed over — applying the
-        # raw value per example multiplied it by the valset size and vetoed
-        # every candidate (t_ad534cdc run 3: all 17 candidates scored the max
-        # 0.25 penalty per example despite 6/17 beating baseline raw).
-        n_val = max(1, len(valset))
-        score -= section_anchor_penalty(
-            skill["body"],
+        score -= gepa_penalty_deduction(
             candidate_text,
-            config.section_anchor_weight,
-            config.section_anchor_max_penalty,
-        ) / n_val
+            skill["body"],
+            config,
+            len(valset),
+        )
         return max(0.0, score)
 
     try:
