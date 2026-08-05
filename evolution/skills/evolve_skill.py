@@ -148,6 +148,7 @@ def compactness_penalty(
     baseline_len: int,
     max_growth: float,
     weight: float,
+    ramp: float = 0.0,
 ) -> float:
     """Growth-based penalty for the GEPA objective (esc-20260803-041142-7c0d).
 
@@ -165,20 +166,38 @@ def compactness_penalty(
     only 0.0039 at weight 0.06 (and 0.0097 even at the original 0.15), less
     than the +0.011 raw score GEPA gained from the added content, so the
     optimizer still selected the bloated candidate and the gate rejected it
-    after the run. Penalizing TOTAL growth once the soft cap is crossed
-    makes +56.5% cost ``0.15 * 0.565 = 0.085`` (~8x the raw gain) so GEPA
-    rejects it internally, while sub-cap growth stays free (as before) and
-    the gmail-monitor +259% case stays at ``0.15 * 2.59 = 0.389`` (< 1.0).
+    after the run. Penalizing TOTAL growth once the soft cap is crossed made
+    +56.5% cost ``0.15 * 0.565 = 0.085``, while sub-cap growth stays free.
 
-    Returns 0 when the candidate is at or under the soft cap (or inputs are
-    degenerate) — i.e. the pre-fix score is unchanged.
+    Recurrence (t_25acb352, web-research 2026-08-06): the 0.085 total was
+    STILL ~6.5x below GEPA's internal raw gain. GEPA never compares
+    per-candidate totals — it SUMS the metric over 3-example acceptance
+    minibatches and AVERAGES it over the valset for the Pareto front, so the
+    penalty's per-example impact (0.085/23 = 0.0037) competed against a
+    measured +0.024/example raw gain (summed +0.54 over the 23-example
+    valset) and lost. Two changes close the gap:
+      * weight raised 0.15 -> 0.6, and
+      * a superlinear ramp past the soft cap: the total-growth term is
+        multiplied by ``(1 + ramp * excess)`` (excess = growth - max_growth),
+        so the marginal cost of bloat rises with the overshoot instead of
+        staying flat. +55.9% now costs ``0.6 * 0.559 * (1 + 20*0.059) =
+        0.731`` (0.032/example — above the +0.024 observed gain), and the
+        whole +50-60% failure band is rejected internally; +60%+ hits the
+        1.0 cap (0.043/example at n_val=23), the strongest possible signal.
+        Sub-cap growth stays free, and the gmail-monitor +259% bloat is
+        capped at 1.0 (the hard growth_limit gate remains the final arbiter).
+
+    ``ramp`` is the superlinear steepening factor (0 = plain total-growth
+    basis). Returns 0 when the candidate is at or under the soft cap (or
+    inputs are degenerate) — i.e. the pre-fix score is unchanged.
     """
     if weight <= 0 or candidate_len <= baseline_len or baseline_len <= 0:
         return 0.0
     growth = (candidate_len - baseline_len) / baseline_len
     if growth <= max_growth:
         return 0.0
-    return min(1.0, weight * growth)
+    excess = growth - max_growth
+    return min(1.0, weight * growth * (1.0 + ramp * excess))
 
 
 def _section_content_markers(body: str) -> set:
@@ -319,6 +338,7 @@ def gepa_penalty_deduction(
         len(baseline_body),
         config.max_prompt_growth,
         config.compactness_weight,
+        config.compactness_ramp,
     )
     anchor = section_anchor_penalty(
         baseline_body,
@@ -327,6 +347,58 @@ def gepa_penalty_deduction(
         config.section_anchor_max_penalty,
     )
     return (compact + anchor) / n
+
+
+# Length-budget guidance for GEPA's reflection prompt (t_25acb352).
+# The soft cap is +50%; the optimizer target is +45% so candidates stop
+# overshooting by ~5-6% and getting rejected by the gate. GEPA renders the
+# metric's feedback verbatim into every reflection minibatch, so this
+# message is the "explicit length budget instruction in the optimizer
+# prompt" — it makes the reflection LLM tighten over-budget instructions.
+GEPA_LENGTH_BUDGET_TARGET = 0.45  # net growth must stay under +45%
+
+
+def _gepa_length_budget_feedback(
+    candidate_text: str,
+    baseline_body: str,
+    config: EvolutionConfig,
+) -> str:
+    """Reflection-prompt feedback steering the optimizer toward compact bodies.
+
+    Returns a short, directive message stating the candidate's current size
+    relative to the baseline and the length budget. When the candidate is
+    under the target it confirms the budget is met (cheap reinforcement);
+    when it is over, it states the violation in numbers and tells the
+    optimizer to tighten. Always ends with the hard rule so the reflection
+    LLM cannot miss it: "Net growth must stay under +45% (soft cap +50%)."
+    """
+    baseline_len = len(baseline_body or "")
+    candidate_len = len(candidate_text or "")
+    if baseline_len <= 0:
+        return "Keep the instruction concise. Net growth must stay under +45% (soft cap +50%)."
+    growth = (candidate_len - baseline_len) / baseline_len
+    growth_pct = f"{growth:+.1%}"
+    size_line = (
+        f"The current skill instruction is {candidate_len:,} chars "
+        f"({growth_pct} vs the {baseline_len:,}-char baseline)."
+    )
+    if growth <= GEPA_LENGTH_BUDGET_TARGET:
+        verdict = (
+            f"This is within the +{GEPA_LENGTH_BUDGET_TARGET:.0%} length budget."
+        )
+    else:
+        verdict = (
+            f"This EXCEEDS the +{GEPA_LENGTH_BUDGET_TARGET:.0%} length budget — "
+            f"the extra size will be penalized and likely rejected by the "
+            f"growth gate. Tighten the instruction: merge redundant sections, "
+            f"remove duplicated guidance, and keep only high-signal wording "
+            f"while preserving every capability."
+        )
+    return (
+        f"{size_line} {verdict} "
+        f"Net growth must stay under +{GEPA_LENGTH_BUDGET_TARGET:.0%} "
+        f"(soft cap +{config.max_prompt_growth:.0%})."
+    )
 
 # ── Timeout budget (t_316c92c4) ──────────────────────────────────────────
 # The cron harness wraps evolution in `gtimeout 480` (cron-evolve.sh) and
@@ -678,12 +750,12 @@ def evolve(
     def gepa_metric(gold, pred, trace=None, pred_name=None, pred_trace=None):
         score = skill_fitness_metric(gold, pred, trace)
         # Compactness + section-anchor pressure (esc-20260803-041142-7c0d,
-        # t_ad534cdc, t_a9db0342): penalize candidates whose body grows past
-        # the soft cap (so GEPA stops proposing bloated variants that the
-        # growth_limit gate would reject anyway — gmail-monitor +259.3%
-        # growth tripped the +100% hard cap twice) and candidates that drop
-        # baseline sections (the semantic metric cannot see structural
-        # drift). The live candidate body rides on the prediction
+        # t_ad534cdc, t_a9db0342, t_25acb352): penalize candidates whose body
+        # grows past the soft cap (so GEPA stops proposing bloated variants
+        # that the growth_limit gate would reject anyway — gmail-monitor
+        # +259.3% growth tripped the +100% hard cap twice) and candidates
+        # that drop baseline sections (the semantic metric cannot see
+        # structural drift). The live candidate body rides on the prediction
         # (SkillModule.forward attaches pred.skill_text); the baseline body
         # is captured in the closure. BOTH penalties are per-CANDIDATE costs
         # and GEPA SUMS the metric over its valset/subsample, so the helper
@@ -691,13 +763,25 @@ def evolve(
         # by the valset size and vetoed every candidate (t_a9db0342: 16/17
         # gmail-monitor candidates; t_ad534cdc run 3: all 17).
         candidate_text = getattr(pred, "skill_text", "") or ""
-        score -= gepa_penalty_deduction(
+        deduction = gepa_penalty_deduction(
             candidate_text,
             skill["body"],
             config,
             len(valset),
         )
-        return max(0.0, score)
+        score = max(0.0, score - deduction)
+
+        # Length-budget feedback for GEPA's reflection prompt (t_25acb352).
+        # The metric's returned feedback is rendered into every reflection
+        # minibatch under "## Feedback", so an over-budget candidate makes
+        # the optimizer's NEXT proposal explicitly shorter. The Aug 6
+        # recurrence showed the numeric penalty alone was ~6.5x too weak
+        # against GEPA's summed raw gain — the optimizer needs to SEE the
+        # budget violation, not just absorb it as a score delta.
+        feedback = _gepa_length_budget_feedback(
+            candidate_text, skill["body"], config
+        )
+        return dspy.Prediction(score=score, feedback=feedback)
 
     try:
         optimizer = dspy.GEPA(

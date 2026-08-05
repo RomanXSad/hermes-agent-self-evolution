@@ -48,10 +48,25 @@ class EvolutionConfig:
     # too weak in the +50-100% band — at C3's 0.06 a +56.5% candidate lost
     # 0.0039 (at 0.15: 0.0097), both below the +0.011 raw score the added
     # content bought, so GEPA selected the bloated candidate the gate then
-    # rejected. With TOTAL-growth basis at 0.15, +56.5% costs 0.085 (~8x the
-    # raw gain) and gmail-monitor +259% costs 0.389 (< 1.0). Sub-cap growth
-    # is still free. The hard growth_limit gate remains the final arbiter.
-    compactness_weight: float = 0.15
+    # rejected. The total-growth basis at 0.15 (t_58d11de6) made +56.5%
+    # cost 0.085, but the Aug 6 recurrence (t_25acb352) proved that is
+    # STILL ~6.5x below GEPA's internal raw gain: GEPA compares per-example
+    # SUMS (acceptance minibatches) and AVERAGES (valset Pareto), so a
+    # per-candidate penalty divided by n_val=23 lands at 0.0037/example
+    # while the bloated candidate's measured raw gain was +0.024/example
+    # (summed +0.54 over the valset). The weight is therefore raised to 0.6
+    # AND the penalty ramps superlinearly past the soft cap
+    # (× (1 + compactness_ramp * excess)), so +55.9% now costs 0.73 total
+    # (0.032/example — above the +0.024 observed gain) and the +50-60%
+    # failure band is rejected internally while sub-cap growth stays free.
+    # gmail-monitor +259.3% now hits the 1.0 cap (was 0.389); the growth
+    # gate remains the final arbiter.
+    compactness_weight: float = 0.6
+    # Superlinear steepening past the soft cap: penalty multiplies by
+    # (1 + compactness_ramp * (growth - max_prompt_growth)) once the cap is
+    # crossed, so the marginal cost of bloat rises with the excess instead of
+    # staying flat (t_25acb352). 0 keeps the plain total-growth basis.
+    compactness_ramp: float = 20.0
 
     # Section-coverage anchor penalty on the GEPA objective (design C2,
     # t_ad534cdc). Fallback structural-drift guard: each baseline markdown

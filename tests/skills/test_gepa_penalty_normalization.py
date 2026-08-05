@@ -45,7 +45,8 @@ ESC_BASELINE_BODY_LEN = 2719
 ESC_BLOATED_BODY_LEN = 9763
 
 SOFT_CAP = 0.5
-WEIGHT = 0.15
+WEIGHT = 0.6    # t_25acb352: raised 0.15 -> 0.6 (Aug 6 recurrence)
+RAMP = 20.0     # t_25acb352: superlinear steepening past the soft cap
 
 # gmail-monitor baseline body (abridged but header/marker-accurate, from
 # test_section_anchor_penalty.py): "gmail-send.py" is the content marker of
@@ -105,40 +106,61 @@ class TestGepaPenaltyNormalization:
             ) == 0.0
 
     def test_overcap_candidate_survives_subsample_when_gain_exceeds_penalty(self):
-        # cand 1 replay (+95.8%): compact = 0.15 * 0.958 = 0.1437 per
-        # CANDIDATE. On a 2-example subsample the pre-fix code subtracted
-        # 0.1437 PER example -> 0.287 summed (the observed ~0.29-0.43
-        # rejection gaps); the fixed code subtracts 0.1437 total, so a
-        # candidate with a +0.20 summed raw gain survives (0.20 > 0.1437)
-        # where pre-fix it was auto-vetoed (0.20 < 0.287).
-        candidate = _len_body(int(BASELINE_BODY_LEN * (1 + CAND1_GROWTH)))
+        # Near-cap replay (+51%): compact = 0.6 * 0.51 * (1 + 20*0.01) =
+        # 0.3672 per CANDIDATE. On a 2-example subsample the pre-fix code
+        # subtracted the RAW per-example penalty (0.306 * 2 = 0.612 summed);
+        # the fixed code subtracts 0.3672 total, so a candidate with a +0.45
+        # summed raw gain survives (0.45 > 0.3672) where pre-fix it was
+        # auto-vetoed (0.45 < 0.612). (The +95.8% cand 1 replay moved to
+        # test_overcap_bloat_hits_cap: its strengthened penalty now caps at
+        # 1.0, so only gains above a full metric point survive — the
+        # t_25acb352 intent of vetoing the +50-60% failure band internally.)
+        candidate = _len_body(int(BASELINE_BODY_LEN * 1.51))
         baseline = _len_body(BASELINE_BODY_LEN)
         n_val = 2
-        raw_gain_summed = 0.20
+        raw_gain_summed = 0.45
 
         per_example = gepa_penalty_deduction(candidate, baseline, _config(), n_val)
         summed_post_fix = n_val * per_example
         # Post-fix: summed penalty == the per-candidate cost exactly once
         assert summed_post_fix == pytest.approx(
-            compactness_penalty(len(candidate), len(baseline), SOFT_CAP, WEIGHT)
+            compactness_penalty(len(candidate), len(baseline), SOFT_CAP, WEIGHT, RAMP)
         )
         # Post-fix: the candidate survives when the summed raw gain beats it
         assert summed_post_fix < raw_gain_summed
         # Pre-fix (raw per-example): the same candidate was auto-vetoed
         pre_fix_summed = compactness_penalty(
-            len(candidate), len(baseline), SOFT_CAP, WEIGHT
+            len(candidate), len(baseline), SOFT_CAP, WEIGHT, RAMP
         ) * n_val
         assert pre_fix_summed > raw_gain_summed
+
+    def test_overcap_bloat_hits_the_cap(self):
+        # cand 1 replay (+95.8%): under the strengthened superlinear ramp the
+        # penalty caps at the full metric range (0.6 * 0.958 * (1+20*0.458)
+        # >> 1.0 -> 1.0). Per-candidate cost is exactly 1.0 for ANY n_val —
+        # the strongest internal veto — while the summed-cost-over-n_val
+        # invariant from t_a9db0342 still holds (never 1.0 * n_val).
+        candidate = _len_body(int(BASELINE_BODY_LEN * (1 + CAND1_GROWTH)))
+        baseline = _len_body(BASELINE_BODY_LEN)
+        expected = compactness_penalty(
+            len(candidate), len(baseline), SOFT_CAP, WEIGHT, RAMP
+        )
+        assert expected == pytest.approx(1.0)
+        for n_val in (1, 2, 3, 8, 23):
+            summed = n_val * gepa_penalty_deduction(
+                candidate, baseline, _config(), n_val
+            )
+            assert summed == pytest.approx(expected)
 
     def test_invariant_n_val_times_deduction_equals_candidate_cost(self):
         # For ANY valset size, the summed deduction over n_val examples must
         # equal the per-candidate cost exactly once — this is what keeps the
         # full-valset behavior identical to the documented design intent
-        # (weight*growth total), not weight*growth*n_val.
+        # (weight*growth*ramp total), not weight*growth*ramp*n_val.
         candidate = _len_body(int(BASELINE_BODY_LEN * (1 + CAND1_GROWTH)))
         baseline = _len_body(BASELINE_BODY_LEN)
         expected = compactness_penalty(
-            len(candidate), len(baseline), SOFT_CAP, WEIGHT
+            len(candidate), len(baseline), SOFT_CAP, WEIGHT, RAMP
         )
         for n_val in (1, 2, 3, 5, 8, 14, 23, 100):
             summed = n_val * gepa_penalty_deduction(
@@ -148,17 +170,18 @@ class TestGepaPenaltyNormalization:
 
     def test_bloat_penalty_stays_punitive_after_normalization(self):
         # esc-20260803-041142-7c0d replay (+259.3%, 2719 -> 9763): the summed
-        # penalty over the FULL valset must still be ~0.389 (weight*growth =
-        # 0.15 * 2.591 = 0.389 < 1.0), NOT 0.389 * n_val — the normalization
-        # weakens the per-example term but the full-valset sum is unchanged
-        # from the design intent, so bloat stays materially costly (and the
-        # hard growth_limit gate below remains the final arbiter).
+        # penalty over ANY eval size must be the full 1.0 cap (the
+        # strengthened ramp sends 0.6 * 2.59 * (1 + 20*2.09) far past 1.0) —
+        # NOT 1.0 * n_val. The normalization weakens the per-example term but
+        # the full-valset sum stays the per-candidate cost, so bloat stays
+        # maximally costly (and the hard growth_limit gate below remains the
+        # final arbiter).
         baseline = _len_body(ESC_BASELINE_BODY_LEN)
         bloat = _len_body(ESC_BLOATED_BODY_LEN)
         expected = compactness_penalty(
-            len(bloat), len(baseline), SOFT_CAP, WEIGHT
+            len(bloat), len(baseline), SOFT_CAP, WEIGHT, RAMP
         )
-        assert expected == pytest.approx(0.389, abs=0.005)
+        assert expected == pytest.approx(1.0)
         assert expected <= 1.0
         for n_val in (2, 3, 8, 23):
             summed = n_val * gepa_penalty_deduction(
@@ -183,11 +206,11 @@ class TestGepaPenaltyNormalization:
 
     def test_section_anchor_shares_the_divisor(self):
         # A candidate that BOTH drops the gmail-send.py section (anchor 0.05)
-        # and grows +95.8% (compact 0.1437) pays (0.05 + 0.1437)/n_val per
-        # example — the two per-candidate costs sum to 0.1937 exactly once
-        # over any valset size, not once each per example. (The abridged
-        # fixture body is padded to the real 2717-char baseline length so the
-        # growth ratio matches run 20260805_120220's candidate 1.)
+        # and grows +95.8% (compact, strengthened: capped 1.0) pays
+        # (0.05 + 1.0)/n_val per example — the two per-candidate costs sum to
+        # 1.05 exactly once over any valset size, not once each per example.
+        # (The abridged fixture body is padded to the real 2717-char baseline
+        # length so the growth ratio matches run 20260805_120220's candidate 1.)
         baseline_body = BASELINE_BODY + (
             "z" * (BASELINE_BODY_LEN - len(BASELINE_BODY))
         )
@@ -195,9 +218,9 @@ class TestGepaPenaltyNormalization:
             "gmail-send.py", "gmail-relay.py"
         ) + ("y" * int(BASELINE_BODY_LEN * CAND1_GROWTH))
         expected = 0.05 + compactness_penalty(
-            len(candidate), len(baseline_body), SOFT_CAP, WEIGHT
+            len(candidate), len(baseline_body), SOFT_CAP, WEIGHT, RAMP
         )
-        assert expected == pytest.approx(0.05 + 0.1437, abs=0.005)
+        assert expected == pytest.approx(1.05, abs=0.005)
         for n_val in (2, 3, 8):
             summed = n_val * gepa_penalty_deduction(
                 candidate, baseline_body, _config(), n_val
