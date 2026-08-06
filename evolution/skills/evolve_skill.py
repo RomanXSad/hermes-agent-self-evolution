@@ -8,6 +8,7 @@ Usage:
 import hashlib
 import json
 import os
+import random
 import re
 import sys
 import threading
@@ -19,6 +20,13 @@ from typing import Optional
 
 import click
 import dspy
+from litellm.exceptions import (
+    APIConnectionError,
+    InternalServerError,
+    RateLimitError,
+    ServiceUnavailableError,
+    Timeout as LiteLLMTimeout,
+)
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
@@ -200,6 +208,47 @@ def compactness_penalty(
     return min(1.0, weight * growth * (1.0 + ramp * excess))
 
 
+# Hard absolute size-cap steering (t_0106aca8 / esc-20260807-001948-42fa).
+# The growth-based compactness penalty is BODY-relative and only engages past
+# the +50% soft cap — it says nothing about the absolute max_skill_size gate,
+# which measures the FULL artifact (frontmatter + body). For any baseline
+# above ~67% of the cap the two gates disagree: task-orchestrator run
+# 20260807_001947 (baseline 18,656/20,000 full = 93%) selected a +11.9% body
+# candidate that passed the growth gate unpenalized yet reassembled to
+# 20,501 chars — 501 over the hard cap — and was rejected AFTER the whole
+# run. An over-cap candidate can never deploy, so it must never win the
+# Pareto front: deduct the maximum (cliff, not a ramp — the gate is a hard
+# reject, so an over-cap candidate has zero deployable value regardless of
+# raw quality). The reflection feedback below tells the optimizer the exact
+# overage so the next proposal tightens.
+SIZE_CAP_PENALTY = 1.0
+
+
+def size_cap_penalty(candidate_full_len: int, max_skill_size: int) -> float:
+    """Hard-veto deduction for candidates over the absolute size cap.
+
+    Returns 0 at/under the cap, SIZE_CAP_PENALTY when over.
+    ``candidate_full_len`` is the FULL reassembled artifact length
+    (frontmatter + body) — the same quantity ``_check_size`` measures.
+    """
+    if max_skill_size <= 0 or candidate_full_len <= max_skill_size:
+        return 0.0
+    return SIZE_CAP_PENALTY
+
+
+def format_failed_constraints(results) -> str:
+    """One-line actionable summary of failed constraints for logs + metrics.
+
+    Replaces the generic "constraints FAILED" reason that left the failure
+    tracker and escalation tickets with no actionable detail (t_0106aca8):
+    each failure is named with its message, e.g.
+    ``size_limit: Size exceeded: 20501/20000 chars (501 over)``.
+    Returns "" when everything passed.
+    """
+    failed = [c for c in results if not c.passed]
+    return "; ".join(f"{c.constraint_name}: {c.message}" for c in failed)
+
+
 def _section_content_markers(body: str) -> set:
     """Distinctive content markers of a section body.
 
@@ -306,8 +355,9 @@ def gepa_penalty_deduction(
     baseline_body: str,
     config: EvolutionConfig,
     n_val: int,
+    frontmatter: Optional[str] = None,
 ) -> float:
-    """Per-example GEPA metric deduction (compactness + section anchor), /n_val.
+    """Per-example GEPA metric deduction (compactness + section anchor + size cap), /n_val.
 
     GEPA SUMS the metric over its valset/subsample (2-3 examples on
     subsamples, the full valset on full evals), so a per-CANDIDATE cost must
@@ -331,6 +381,15 @@ def gepa_penalty_deduction(
 
     Returns the deduction for ONE example (0 when the candidate is at or
     under the soft cap and keeps every baseline section).
+
+    When ``frontmatter`` is provided, a third term joins the sum: the hard
+    absolute size-cap veto (t_0106aca8). The size_limit gate measures the
+    FULL reassembled artifact (frontmatter + body), while the compactness
+    term is body-relative — so a near-cap baseline can produce a candidate
+    that passes the growth gate yet exceeds max_skill_size (task-orchestrator
+    run 20260807_001947: +11.9% body growth, 20,501/20,000 full). The veto
+    makes such candidates unselectable. With ``frontmatter=None`` (legacy
+    callers/tests) the term is skipped and the deduction is unchanged.
     """
     n = max(1, n_val)
     compact = compactness_penalty(
@@ -346,7 +405,13 @@ def gepa_penalty_deduction(
         config.section_anchor_weight,
         config.section_anchor_max_penalty,
     )
-    return (compact + anchor) / n
+    sizecap = 0.0
+    if frontmatter is not None:
+        sizecap = size_cap_penalty(
+            len(reassemble_skill(frontmatter, candidate_text)),
+            config.max_skill_size,
+        )
+    return (compact + anchor + sizecap) / n
 
 
 # Length-budget guidance for GEPA's reflection prompt (t_25acb352).
@@ -362,6 +427,7 @@ def _gepa_length_budget_feedback(
     candidate_text: str,
     baseline_body: str,
     config: EvolutionConfig,
+    frontmatter: Optional[str] = None,
 ) -> str:
     """Reflection-prompt feedback steering the optimizer toward compact bodies.
 
@@ -371,11 +437,41 @@ def _gepa_length_budget_feedback(
     when it is over, it states the violation in numbers and tells the
     optimizer to tighten. Always ends with the hard rule so the reflection
     LLM cannot miss it: "Net growth must stay under +45% (soft cap +50%)."
+
+    When ``frontmatter`` is provided, an absolute-cap sentence is added
+    (t_0106aca8): the size_limit gate measures the FULL artifact
+    (frontmatter + body), and the growth budget alone let a +11.9% candidate
+    sail past the hard 20K cap on a 93%-of-cap baseline (task-orchestrator
+    run 20260807_001947). The optimizer must see the absolute headroom — it
+    is the binding constraint on near-cap baselines. With
+    ``frontmatter=None`` (legacy callers/tests) the message is unchanged.
     """
     baseline_len = len(baseline_body or "")
     candidate_len = len(candidate_text or "")
+    abs_line = ""
+    if frontmatter is not None:
+        full_len = len(reassemble_skill(frontmatter, candidate_text or ""))
+        cap = config.max_skill_size
+        if full_len > cap:
+            over = full_len - cap
+            abs_line = (
+                f" CRITICAL: the full skill file (frontmatter + instruction) "
+                f"is {full_len:,} chars — {over:,} OVER the hard {cap:,}-char "
+                f"size cap. An over-cap candidate is ALWAYS rejected by the "
+                f"size gate regardless of quality. Shorten the instruction by "
+                f"at least {over:,} chars."
+            )
+        else:
+            abs_line = (
+                f" The full skill file is {full_len:,}/{cap:,} chars "
+                f"({cap - full_len:,} chars of headroom) — never cross the "
+                f"hard size cap."
+            )
     if baseline_len <= 0:
-        return "Keep the instruction concise. Net growth must stay under +45% (soft cap +50%)."
+        return (
+            f"Keep the instruction concise.{abs_line} "
+            "Net growth must stay under +45% (soft cap +50%)."
+        )
     growth = (candidate_len - baseline_len) / baseline_len
     growth_pct = f"{growth:+.1%}"
     size_line = (
@@ -395,7 +491,7 @@ def _gepa_length_budget_feedback(
             f"while preserving every capability."
         )
     return (
-        f"{size_line} {verdict} "
+        f"{size_line} {verdict}{abs_line} "
         f"Net growth must stay under +{GEPA_LENGTH_BUDGET_TARGET:.0%} "
         f"(soft cap +{config.max_prompt_growth:.0%})."
     )
@@ -410,6 +506,77 @@ def _gepa_length_budget_feedback(
 DEFAULT_MAX_BUDGET_SECONDS = 600  # must match cron-evolve.sh `gtimeout 600`
 DEFAULT_LLM_TIMEOUT_SECONDS = 60  # per-attempt; litellm default is 600s
 DEFAULT_LLM_RETRIES = 2           # per-call; dspy default is 8
+DEFAULT_LLM_MAX_ATTEMPTS = 3      # total attempts (1 initial + 2 retries)
+DEFAULT_RETRY_BASE_SECONDS = 1.0  # jittered backoff: base * 2**attempt
+DEFAULT_RETRY_MAX_SECONDS = 20.0  # backoff cap — a retry wait must never eat the budget
+DEFAULT_GEPA_NUM_THREADS = 4      # parallel rollout evaluation (t_e94c1411)
+GEPA_TIME_BUDGET_RESERVE_SECONDS = 150  # kept for validate + holdout + report after GEPA
+# t_e94c1411: default CAP on the GEPA phase, independent of the wrapper
+# budget. The stopper only fires BETWEEN iterations, so an in-flight
+# iteration (reflection + full pareto eval) overshoots by up to ~75s on a
+# slow day; add a parallel cold holdout (~35s at 4 threads) + validate /
+# report (~10s) and 180s keeps the whole run <= ~300s. On fast days the
+# run lands ~200-220s. Deeper optimization is still available via
+# --gepa-time-budget for manual runs.
+DEFAULT_GEPA_TIME_BUDGET_SECONDS = 180
+
+# Transient API failures worth a jittered retry. Anything else (auth,
+# bad request, context length) re-raises immediately — retrying those
+# just burns budget.
+TRANSIENT_LLM_ERRORS = (
+    RateLimitError,
+    APIConnectionError,
+    ServiceUnavailableError,
+    InternalServerError,
+    LiteLLMTimeout,
+)
+
+
+class JitteredRetryLM(dspy.LM):
+    """dspy.LM with per-call timeout + jittered exponential backoff (t_e94c1411).
+
+    Root cause: GEPA rollouts are sequential LLM calls with ~3x time-of-day
+    latency variance (1.3s-4.2s/call on deepseek-chat). With num_threads > 1
+    the calls run concurrently, so transient 429/5xx responses would retry in
+    lockstep under litellm's non-jittered ``wait_exponential`` (or worse, the
+    default ``constant_retry`` strategy) and collide again — the classic
+    thundering-herd pattern. Full jitter (``uniform(0, cap)`` per AWS
+    architecture blog) decorrelates the retries.
+
+    ``num_retries`` is forced to 0 on the inner litellm call so ALL retry
+    policy lives here: per-attempt timeout stays at ``timeout_s`` and the
+    total wait is bounded by
+    ``max_attempts * (timeout_s + max_delay)`` — a single stuck call can
+    never exceed its slice of the evolution budget.
+    """
+
+    def __init__(self, model: str, *, timeout_s: int = DEFAULT_LLM_TIMEOUT_SECONDS,
+                 max_attempts: int = DEFAULT_LLM_MAX_ATTEMPTS,
+                 base_delay: float = DEFAULT_RETRY_BASE_SECONDS,
+                 max_delay: float = DEFAULT_RETRY_MAX_SECONDS, **kwargs):
+        kwargs.pop("num_retries", None)
+        super().__init__(model, timeout=timeout_s, num_retries=0, **kwargs)
+        self._jb_max_attempts = max_attempts
+        self._jb_base_delay = base_delay
+        self._jb_max_delay = max_delay
+
+    def __call__(self, *args, **kwargs):
+        last_exc: Optional[Exception] = None
+        for attempt in range(1, self._jb_max_attempts + 1):
+            try:
+                return super().__call__(*args, **kwargs)
+            except TRANSIENT_LLM_ERRORS as e:
+                last_exc = e
+                if attempt == self._jb_max_attempts:
+                    raise
+                cap = min(self._jb_max_delay,
+                          self._jb_base_delay * (2 ** (attempt - 1)))
+                delay = random.uniform(0, cap)
+                print(f"  ⚠ transient LLM error ({type(e).__name__}), "
+                      f"retry {attempt}/{self._jb_max_attempts - 1} in {delay:.1f}s")
+                time.sleep(delay)
+        assert last_exc is not None  # unreachable — loop either returns or raises
+        raise last_exc
 
 
 def make_lm(model: str) -> dspy.LM:
@@ -418,13 +585,11 @@ def make_lm(model: str) -> dspy.LM:
     dspy/litellm defaults allow a single stalled call to hang for 600s+ with
     8 retries — longer than the entire 480s evolution budget. A stalled call
     must instead raise quickly so the harness can classify it (API error)
-    rather than burn the budget and get SIGKILLed with no output.
+    rather than burn the budget and get SIGKILLed with no output. Retries on
+    transient errors use jittered exponential backoff so parallel GEPA
+    rollouts don't re-collide on rate limits (t_e94c1411).
     """
-    return dspy.LM(
-        model,
-        timeout=DEFAULT_LLM_TIMEOUT_SECONDS,  # passed through to litellm
-        num_retries=DEFAULT_LLM_RETRIES,      # dspy-level retry cap
-    )
+    return JitteredRetryLM(model, timeout_s=DEFAULT_LLM_TIMEOUT_SECONDS)
 
 
 def _holdout_cache_key(model: str, skill_hash: str, program: str,
@@ -458,6 +623,7 @@ def evaluate_holdout(
     max_budget_seconds: Optional[float] = None,
     score_cache: Optional[dict] = None,
     cache_key=None,
+    num_threads: int = 1,
 ) -> dict:
     """Score baseline vs optimized on the holdout set within a wall-clock budget.
 
@@ -466,6 +632,12 @@ def evaluate_holdout(
     ``max_budget_seconds`` is set, the loop stops early and returns the scores
     gathered so far with ``budget_exceeded=True`` — a PARTIAL result the
     caller can report instead of the gtimeout wrapper killing the process.
+
+    ``num_threads`` > 1 runs the uncached LLM calls through a
+    ThreadPoolExecutor (t_e94c1411): cold holdout drops from ~107s
+    sequential to ~35s at 4 threads. Same graceful-cancel semantics: on
+    budget expiry pending futures are cancelled and in-flight calls finish
+    (bounded by the per-call timeout).
 
     When ``score_cache`` + ``cache_key`` are provided, scores are memoized per
     (program, example, sample): warm runs with an unchanged (model, skill)
@@ -488,51 +660,83 @@ def evaluate_holdout(
             return float("inf")
         return max_budget_seconds - (time.monotonic() - start)
 
-    for ex in holdout_examples:
-        # Buffer this example's phase medians and commit BOTH only when the
-        # example completes. Appending the baseline as soon as its phase
-        # finishes is wrong: if the budget then expires at the start of the
-        # evolved phase, the baseline is in the list without its evolved
-        # partner — mismatched list lengths and a biased improvement
-        # estimate on the partial-result path (t_58d11de6).
-        example_results = {"baseline": None, "evolved": None}
-        for program, module in (("baseline", baseline_module), ("evolved", optimized_module)):
-            sample_scores = []
+    # Gather cached scores and build the uncached task list up front so the
+    # LLM calls can run in PARALLEL (t_e94c1411): a cold holdout is 13 ex x
+    # 2 programs x 3 samples = 78 sequential calls (~107s at deepseek-chat
+    # latency) — the second-largest phase after GEPA. With num_threads=4 a
+    # cold holdout drops to ~35s; a fully-cached holdout still makes zero
+    # calls and returns instantly.
+    sample_scores: dict = {}  # (ex_idx, program) -> {sample_i: score}
+    tasks = []                # (ex_idx, program, sample_i, cache_key)
+    modules = {"baseline": baseline_module, "evolved": optimized_module}
+    for ex_idx, ex in enumerate(holdout_examples):
+        for program in ("baseline", "evolved"):
             for sample_i in range(samples):
-                if _remaining() <= 0:
-                    budget_exceeded = True
-                    break
                 key = cache_key(ex, program, sample_i) if cache_key else None
                 if key is not None and key in score_cache:
-                    sample_scores.append(score_cache[key])
+                    sample_scores.setdefault((ex_idx, program), {})[sample_i] = score_cache[key]
                     cache_hits += 1
-                    continue
-                if lm is not None:
-                    with dspy.context(lm=lm):
-                        pred = module(task_input=ex.task_input)
                 else:
-                    pred = module(task_input=ex.task_input)
-                sample_scores.append(metric(ex, pred))
+                    tasks.append((ex_idx, program, sample_i, key))
+
+    def _call(task):
+        ex_idx, program, sample_i, _key = task
+        ex = holdout_examples[ex_idx]
+        module = modules[program]
+        # dspy.context is set INSIDE the worker so it applies in the worker
+        # thread (contextvars do not propagate into ThreadPoolExecutor).
+        if lm is not None:
+            with dspy.context(lm=lm):
+                pred = module(task_input=ex.task_input)
+        else:
+            pred = module(task_input=ex.task_input)
+        return metric(ex, pred)
+
+    def _record(task, score) -> None:
+        ex_idx, program, sample_i, key = task
+        sample_scores.setdefault((ex_idx, program), {})[sample_i] = score
+        if key is not None:
+            score_cache[key] = score
+
+    if tasks and num_threads > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=num_threads, thread_name_prefix="holdout") as pool:
+            futures = {pool.submit(_call, t): t for t in tasks}
+            # Consume in submission order; on budget expiry stop WAITING on
+            # new results and cancel whatever hasn't started. In-flight calls
+            # (<= num_threads, each bounded by the per-call 60s timeout)
+            # finish during pool shutdown — a bounded, graceful overshoot.
+            for fut, task in futures.items():
+                if _remaining() <= 0:
+                    budget_exceeded = True
+                    for f in futures:
+                        f.cancel()
+                    break
+                _record(task, fut.result())
                 calls_made += 1
-                if key is not None:
-                    score_cache[key] = sample_scores[-1]
-            if budget_exceeded:
-                # Budget expired during THIS example (mid-sample or between
-                # the baseline and evolved phases): the example is
-                # INCOMPLETE, so neither phase's scores may be committed —
-                # appending only the baseline produced mismatched
-                # baseline/evolved list lengths (and a biased improvement
-                # estimate) on the partial-result path (t_58d11de6).
+    else:
+        for task in tasks:
+            if _remaining() <= 0:
+                budget_exceeded = True
                 break
-            # Median aggregation (smooths LLM stochasticity; baseline variance
-            # was 5x larger than plausible improvements with 1 sample).
-            sample_scores.sort()
-            example_results[program] = sample_scores[len(sample_scores) // 2]
-        if budget_exceeded:
-            break
-        # Example fully complete: commit both phase medians atomically.
-        results["baseline"].append(example_results["baseline"])
-        results["evolved"].append(example_results["evolved"])
+            _record(task, _call(task))
+            calls_made += 1
+
+    # Median aggregation (smooths LLM stochasticity; baseline variance was
+    # 5x larger than plausible improvements with 1 sample). An example's
+    # medians are committed ONLY when BOTH its phases have every sample —
+    # appending the baseline without its evolved partner produced mismatched
+    # list lengths and a biased improvement estimate on the partial-result
+    # path (t_58d11de6). Cache-warmed samples count toward completeness.
+    for ex_idx in range(len(holdout_examples)):
+        b = sample_scores.get((ex_idx, "baseline"), {})
+        e = sample_scores.get((ex_idx, "evolved"), {})
+        if len(b) < samples or len(e) < samples:
+            continue  # incomplete example — commit neither phase
+        b_sorted = sorted(b.values())
+        e_sorted = sorted(e.values())
+        results["baseline"].append(b_sorted[len(b_sorted) // 2])
+        results["evolved"].append(e_sorted[len(e_sorted) // 2])
         evaluated += 1
 
     return {
@@ -547,14 +751,18 @@ def evaluate_holdout(
 
 
 # ── In-process budget watchdog (t_316c92c4) ──────────────────────────────
-# The cron harness wraps evolution in `gtimeout 480` (cron-evolve.sh) and
+# The cron harness wraps evolution in `gtimeout 600` (cron-evolve.sh) and
 # SIGKILLs on expiry with NO output — verified failure: a cold-cache GEPA
 # phase consumed 439s of the 480s budget (141 rollouts x 4.14s), leaving the
-# holdout phase 71s and the process killed mid-call. GEPA's iteration loop is
-# not hookable, so the only structural guards are (a) this watchdog, which
-# exits just BEFORE gtimeout with a partial checkpoint and the SAME exit code
-# (124) so the cron harness auto-retries (and ~/.dspy_cache makes the retry
-# warm/fast), and (b) holdout skip + headroom below.
+# holdout phase 71s and the process killed mid-call. Guards, outermost first:
+# (a) this watchdog, which exits just BEFORE gtimeout with a partial
+# checkpoint and the SAME exit code (124) so the cron harness auto-retries
+# (and ~/.dspy_cache makes the retry warm/fast), (b) the GEPA-phase wall-clock
+# stopper below (t_e94c1411) — gepa.optimize accepts stop_callbacks via
+# dspy.GEPA(gepa_kwargs=...), so the optimizer loop IS hookable on dspy
+# 3.2.1+: at the time budget it stops gracefully and returns the best
+# candidate found so far instead of burning the whole run, and (c) holdout
+# skip + headroom below.
 BUDGET_EXIT_CODE = 124                # same as gtimeout: cron auto-retries
 WATCHDOG_LEAD_SECONDS = 10            # exit before gtimeout fires, checkpoint first
 HOLDOUT_SKIP_THRESHOLD_SECONDS = 60   # below this remaining budget: skip holdout
@@ -592,6 +800,29 @@ def start_budget_watchdog(max_budget: int, checkpoint: dict, checkpoint_path: Pa
     return t
 
 
+class GepaTimeStop:
+    """Wall-clock stopper for the GEPA phase with a ``fired`` flag (t_e94c1411).
+
+    Same protocol as ``gepa.utils.stop_condition.TimeoutStopCondition``
+    (callable taking a GEPAState, returning bool) but records WHEN it fired
+    so the run can report a graceful early stop in metrics instead of it
+    being indistinguishable from a completed optimization. Passed to GEPA via
+    ``dspy.GEPA(gepa_kwargs={"stop_callbacks": ...})`` — gepa.optimize checks
+    stoppers between iterations and returns the best candidate so far.
+    """
+
+    def __init__(self, timeout_seconds: float):
+        self.timeout_seconds = timeout_seconds
+        self.start_time = time.time()
+        self.fired = False
+
+    def __call__(self, gepa_state) -> bool:
+        if time.time() - self.start_time > self.timeout_seconds:
+            self.fired = True
+            return True
+        return False
+
+
 def evolve(
     skill_name: str,
     iterations: int = 10,
@@ -605,6 +836,8 @@ def evolve(
     seed: Optional[int] = None,
     max_budget: int = DEFAULT_MAX_BUDGET_SECONDS,
     holdout_samples: int = 3,
+    num_threads: int = DEFAULT_GEPA_NUM_THREADS,
+    gepa_time_budget: Optional[int] = None,
 ):
     """Main evolution function — orchestrates the full optimization loop."""
     _seed = seed if seed is not None else 42
@@ -768,6 +1001,7 @@ def evolve(
             skill["body"],
             config,
             len(valset),
+            frontmatter=skill["frontmatter"],
         )
         score = max(0.0, score - deduction)
 
@@ -779,15 +1013,40 @@ def evolve(
         # against GEPA's summed raw gain — the optimizer needs to SEE the
         # budget violation, not just absorb it as a score delta.
         feedback = _gepa_length_budget_feedback(
-            candidate_text, skill["body"], config
+            candidate_text, skill["body"], config,
+            frontmatter=skill["frontmatter"],
         )
         return dspy.Prediction(score=score, feedback=feedback)
 
+    # Defaults for the MIPROv2 fallback path (no GEPA stopper there).
+    gepa_budget: Optional[int] = None
+    gepa_stopper: Optional[GepaTimeStop] = None
     try:
+        # t_e94c1411: parallel rollouts + graceful GEPA-phase time stop.
+        # Root cause of the recurring cron timeouts: GEPA's rollouts are
+        # sequential LLM calls with ~3x time-of-day latency variance
+        # (1.3s-4.2s/call on deepseek-chat) — 5 iterations = 185 rollouts =
+        # up to ~780s on a slow day, over the 600s wrapper. num_threads
+        # parallelizes the independent rollout evaluations (worst case
+        # 185 x 4.2s / 4 ~= 195s); the stopper ends the optimization phase
+        # gracefully at the time budget, keeping the best candidate found
+        # so far and leaving GEPA_TIME_BUDGET_RESERVE_SECONDS for
+        # validate + holdout + report.
+        gepa_budget = gepa_time_budget or min(
+            DEFAULT_GEPA_TIME_BUDGET_SECONDS,
+            max(120, max_budget - GEPA_TIME_BUDGET_RESERVE_SECONDS),
+        )
+        gepa_stopper = GepaTimeStop(gepa_budget)
+        console.print(
+            f"  GEPA budget: {gepa_budget}s wall-clock stop, "
+            f"{num_threads} parallel rollout threads"
+        )
         optimizer = dspy.GEPA(
             metric=gepa_metric,
             reflection_lm=lm,
             max_full_evals=iterations,
+            num_threads=num_threads,
+            gepa_kwargs={"stop_callbacks": gepa_stopper},
         )
 
         # Pass the FROZEN valset to GEPA. Without it GEPA warns "No valset
@@ -820,8 +1079,15 @@ def evolve(
 
     elapsed = time.time() - start_time
     console.print(f"\n  Optimization completed in {elapsed:.1f}s")
+    gepa_stopped_early = bool(gepa_stopper and gepa_stopper.fired)
+    if gepa_stopped_early:
+        console.print(
+            f"  [yellow]⏱ GEPA stopped gracefully at the {gepa_budget}s "
+            f"wall-clock budget — using best candidate found so far[/yellow]"
+        )
     checkpoint["phase"] = "validate"
     checkpoint["elapsed_seconds"] = round(time.time() - run_start, 1)
+    checkpoint["gepa_stopped_early"] = gepa_stopped_early
     write_checkpoint(checkpoint, checkpoint_path)
 
     # ── 6. Extract evolved skill text ───────────────────────────────────
@@ -891,7 +1157,16 @@ def evolve(
                     all_pass = False
 
     if not all_pass:
-        console.print("[red]✗ Evolved skill FAILED constraints — not deploying[/red]")
+        # Name the failing constraint(s) in the marker line itself — a bare
+        # "constraints FAILED" left the failure tracker and escalation
+        # tickets with no actionable detail (t_0106aca8). cron-evolve.sh
+        # greps the substring "Evolved skill FAILED constraints" — keep it.
+        failure_summary = format_failed_constraints(evolved_constraints)
+        failed_names = ", ".join(
+            c.constraint_name for c in evolved_constraints if not c.passed
+        )
+        console.print(f"[red]✗ Evolved skill FAILED constraints ({failed_names}) — not deploying[/red]")
+        console.print(f"[red]  → {failure_summary}[/red]")
         # Still save for inspection (FD-exhaustion-safe write: the original
         # 'error 1' crashed here on OSError 24 and got mislabeled as an API
         # error by the cron wrapper). Write BOTH a top-level marker AND a
@@ -920,8 +1195,23 @@ def evolve(
                 "optimizer_model": optimizer_model,
                 "eval_model": eval_model,
                 "constraints_passed": False,
+                # Name the failing constraint(s) machine-readably, and record
+                # the FULL-artifact sizes the size_limit gate actually
+                # measures — the body-only sizes understated the gate-relevant
+                # size by the frontmatter (~3.2K on task-orchestrator run
+                # 20260807_001947: reported 17298, gate measured 20501).
+                "failed_constraints": [
+                    c.constraint_name for c in evolved_constraints if not c.passed
+                ],
+                "constraint_failures": failure_summary,
+                "constraints": [
+                    {"name": c.constraint_name, "passed": c.passed, "message": c.message}
+                    for c in evolved_constraints
+                ],
                 "baseline_size": len(skill["body"]),
                 "evolved_size": len(evolved_body),
+                "baseline_full_size": len(skill["raw"]),
+                "evolved_full_size": len(evolved_full),
                 "elapsed_seconds": round(time.time() - run_start, 1),
             }, indent=2),
             "failure metrics",
@@ -999,6 +1289,7 @@ def evolve(
                 max_budget_seconds=holdout_budget,
                 score_cache=score_cache,
                 cache_key=cache_key_fn,
+                num_threads=num_threads,
             )
         except SystemExit:
             raise
@@ -1092,11 +1383,20 @@ def evolve(
         "improvement": improvement,
         "baseline_size": len(skill["body"]),
         "evolved_size": len(evolved_body),
+        # Full-artifact sizes — the quantity the size_limit gate measures
+        # (frontmatter + body). Body-only sizes understated it by the
+        # frontmatter (~3.2K on task-orchestrator, t_0106aca8).
+        "baseline_full_size": len(skill["raw"]),
+        "evolved_full_size": len(evolved_full),
         "train_examples": len(dataset.train),
         "val_examples": len(dataset.val),
         "holdout_examples": len(dataset.holdout),
         "elapsed_seconds": elapsed,
         "constraints_passed": all_pass,
+        "constraints": [
+            {"name": c.constraint_name, "passed": c.passed, "message": c.message}
+            for c in evolved_constraints
+        ],
         "holdout_complete": not holdout_result["budget_exceeded"],
         "holdout_skipped": holdout_result.get("skipped", False),
         "holdout_examples_evaluated": holdout_result["examples_evaluated"],
@@ -1104,6 +1404,9 @@ def evolve(
         "holdout_cache_hits": holdout_result["cache_hits"],
         "holdout_calls_made": holdout_result["calls_made"],
         "max_budget_seconds": max_budget,
+        "gepa_num_threads": num_threads,
+        "gepa_time_budget_seconds": gepa_budget,
+        "gepa_stopped_early": gepa_stopped_early,
     }
     write_text_guarded(output_dir / "metrics.json", json.dumps(metrics, indent=2), "metrics")
 
@@ -1133,7 +1436,13 @@ def evolve(
               help=f"Hard wall-clock budget in seconds (default {DEFAULT_MAX_BUDGET_SECONDS}; must match the cron gtimeout wrapper)")
 @click.option("--holdout-samples", default=3, type=int,
               help="Samples per holdout example, median-aggregated (default 3)")
-def main(skill, iterations, eval_source, dataset_path, optimizer_model, eval_model, hermes_repo, run_tests, dry_run, seed, max_budget, holdout_samples):
+@click.option("--num-threads", default=DEFAULT_GEPA_NUM_THREADS, type=int,
+              help=f"Parallel GEPA rollout evaluation threads (default {DEFAULT_GEPA_NUM_THREADS})")
+@click.option("--gepa-time-budget", default=None, type=int,
+              help="Wall-clock budget for the GEPA phase in seconds; at expiry the optimizer "
+                   "stops gracefully with the best candidate so far "
+                   "(default: max_budget - reserve)")
+def main(skill, iterations, eval_source, dataset_path, optimizer_model, eval_model, hermes_repo, run_tests, dry_run, seed, max_budget, holdout_samples, num_threads, gepa_time_budget):
     """Evolve a Hermes Agent skill using DSPy + GEPA optimization."""
     evolve(
         skill_name=skill,
@@ -1148,6 +1457,8 @@ def main(skill, iterations, eval_source, dataset_path, optimizer_model, eval_mod
         seed=seed,
         max_budget=max_budget,
         holdout_samples=holdout_samples,
+        num_threads=num_threads,
+        gepa_time_budget=gepa_time_budget,
     )
 
 
