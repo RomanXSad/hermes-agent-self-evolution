@@ -41,12 +41,18 @@ class TestVerbosityPenalty:
         assert _verbosity_penalty("a" * 50, "b" * 100) == 0.0  # shorter = free
 
     def test_longer_output_ramps_to_cap(self):
-        # ratio 1.1 -> (1.1 - 1.0) * 1.5 = 0.15
-        assert _verbosity_penalty("a" * 110, "b" * 100) == pytest.approx(0.15)
-        # ratio 1.2 -> capped at 0.3
-        assert _verbosity_penalty("a" * 120, "b" * 100) == pytest.approx(0.3)
-        # ratio 3.0 -> still capped at 0.3
-        assert _verbosity_penalty("a" * 300, "b" * 100) == pytest.approx(0.3)
+        # t_efc5a4be change 5: smooth relative curve 0.3 * (1 - 1/ratio).
+        # The old ramp saturated at 0.3 for every ratio >= 1.2 (a constant
+        # offset that floored weak examples to 0); the new curve rises
+        # gently and is only asymptotic to 0.3.
+        assert _verbosity_penalty("a" * 110, "b" * 100) == pytest.approx(0.3 * (1 - 1 / 1.1))
+        assert _verbosity_penalty("a" * 120, "b" * 100) == pytest.approx(0.05)   # 1.2x
+        assert _verbosity_penalty("a" * 150, "b" * 100) == pytest.approx(0.10)   # 1.5x
+        assert _verbosity_penalty("a" * 200, "b" * 100) == pytest.approx(0.15)   # 2x
+        assert _verbosity_penalty("a" * 300, "b" * 100) == pytest.approx(0.20)   # 3x
+        # Monotone increasing, asymptotic to (never reaching) 0.3.
+        assert _verbosity_penalty("a" * 10000, "b" * 100) < 0.3
+        assert _verbosity_penalty("a" * 400, "b" * 100) > _verbosity_penalty("a" * 300, "b" * 100)
 
     def test_degenerate_inputs_never_penalize(self):
         assert _verbosity_penalty("", "") == 0.0
@@ -70,7 +76,7 @@ class TestKeywordBranchVerbosityCost:
         # The verbose output still recites every expected keyword (overlap
         # 1.0 -> raw 1.0), so the gap must come from the verbosity cost.
         assert concise == pytest.approx(1.0)
-        assert verbose <= 0.7  # 1.0 - min(0.3, ...) with ratio > 1.2
+        assert verbose == pytest.approx(1.0 - _verbosity_penalty(verbose_out, expected))
 
     def test_empty_output_scores_zero(self, monkeypatch):
         monkeypatch.setattr(fitness, "_get_embedding_scorer", lambda: None)

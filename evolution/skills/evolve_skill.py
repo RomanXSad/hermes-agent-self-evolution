@@ -7,9 +7,11 @@ Usage:
 
 import hashlib
 import json
+import math
 import os
 import random
 import re
+import statistics
 import sys
 import threading
 import time
@@ -511,14 +513,259 @@ DEFAULT_RETRY_BASE_SECONDS = 1.0  # jittered backoff: base * 2**attempt
 DEFAULT_RETRY_MAX_SECONDS = 20.0  # backoff cap — a retry wait must never eat the budget
 DEFAULT_GEPA_NUM_THREADS = 4      # parallel rollout evaluation (t_e94c1411)
 GEPA_TIME_BUDGET_RESERVE_SECONDS = 150  # kept for validate + holdout + report after GEPA
-# t_e94c1411: default CAP on the GEPA phase, independent of the wrapper
-# budget. The stopper only fires BETWEEN iterations, so an in-flight
-# iteration (reflection + full pareto eval) overshoots by up to ~75s on a
-# slow day; add a parallel cold holdout (~35s at 4 threads) + validate /
-# report (~10s) and 180s keeps the whole run <= ~300s. On fast days the
-# run lands ~200-220s. Deeper optimization is still available via
-# --gepa-time-budget for manual runs.
-DEFAULT_GEPA_TIME_BUDGET_SECONDS = 180
+# t_efc5a4be (change 3): default CAP on the GEPA phase, raised 180 -> 300.
+# Root cause (t_c6854d26): at 180s the cap was the binding constraint — the
+# stopper fired before GEPA could evaluate candidates on the valset, and
+# pipeline-verification produced its 4th consecutive zero-diff. Wall-time
+# bound: 300s budget + ~44s stopper overshoot (fires only BETWEEN
+# iterations; an in-flight iteration overshoots) + ~35s parallel cold
+# holdout (4 threads) + ~10s validate/report ~= 400s — safely under the
+# 590s in-process watchdog (max_budget 600 - WATCHDOG_LEAD 10), so the
+# t_e94c1411 timeout guarantee is preserved. Regression-tested in
+# tests/skills/test_gepa_acceptance_config.py. Deeper optimization is still
+# available via --gepa-time-budget for manual runs.
+DEFAULT_GEPA_TIME_BUDGET_SECONDS = 300
+GEPA_STOPPER_OVERSHOOT_SECONDS = 44   # observed in-flight-iteration overshoot bound
+GEPA_HOLDOUT_PHASE_SECONDS = 35       # parallel cold holdout at 4 threads
+GEPA_REPORT_PHASE_SECONDS = 10        # validate + report + metrics write
+
+# ── GEPA acceptance/eval configuration (t_efc5a4be; root cause t_c6854d26) ──
+# pipeline-verification run 20260807_120902: GEPA proposed 6 real rewrites
+# and rejected all 6 — the zero-diff was structurally guaranteed by config,
+# not skill quality (candidates beat baseline on 6/9 train examples, mean
+# embedding 0.513 vs 0.488):
+#   * acceptance minibatches came from the TRAINSET while selection/deploy
+#     target the valset/holdout (misaligned — the gmail-monitor lesson);
+#   * 3-example minibatch sums had a noise floor of ~0.108, at/above 3 of
+#     the 6 raw rejection margins (0.012/0.10/0.12);
+#   * 4/6 candidates were 52-83% over the +50% growth cap and paid
+#     0.088-0.2/example compactness deductions — undeployable by design;
+#   * the verbosity penalty was a constant -0.300 on every output.
+DEFAULT_GEPA_MINIBATCH_SIZE = 5        # was dspy default 3 (changes 1+2)
+GEPA_ACCEPTANCE_MINIBATCH_SOURCE = "valset"  # sample acceptance minibatches from valset, not trainset
+METRIC_NOISE_SIGMA = 0.063             # per-example metric noise, mean of measured 0.043-0.078 (t_c6854d26)
+ACCEPTANCE_SIGMA_MULTIPLE = 2.0        # change 6: deploy requires a >2-sigma margin
+
+
+def noise_aware_acceptance(
+    baseline_scores: list,
+    candidate_scores: list,
+    sigma: float = METRIC_NOISE_SIGMA,
+    sigma_multiple: float = ACCEPTANCE_SIGMA_MULTIPLE,
+) -> dict:
+    """Paired noise-aware acceptance gate (t_efc5a4be, changes 2+6).
+
+    Compares baseline vs candidate on the SAME examples (paired per-example
+    deltas; each score is already median-of-3 aggregated over samples — the
+    holdout path's ``--holdout-samples 3``). A candidate is accepted only
+    when the mean delta exceeds ``sigma_multiple * sigma / sqrt(n)`` — the
+    2-sigma noise floor of the mean estimator — AND the median delta is
+    positive (a single outlier example cannot carry the decision).
+    Sub-noise-floor improvements can no longer flip a rejection.
+    """
+    n = min(len(baseline_scores), len(candidate_scores))
+    if n == 0:
+        return {
+            "accepted": False, "reason": "no_scores", "n": 0,
+            "mean_delta": None, "median_delta": None, "margin": None,
+            "sigma": sigma, "sigma_multiple": sigma_multiple,
+        }
+    margin = sigma_multiple * sigma / math.sqrt(n)
+    deltas = [c - b for b, c in zip(baseline_scores[:n], candidate_scores[:n])]
+    mean_delta = sum(deltas) / n
+    median_delta = statistics.median(deltas)
+    accepted = mean_delta > margin and median_delta > 0
+    return {
+        "accepted": accepted,
+        "reason": "margin_above_noise_floor" if accepted else "below_noise_floor",
+        "n": n,
+        "mean_delta": mean_delta,
+        "median_delta": median_delta,
+        "margin": margin,
+        "sigma": sigma,
+        "sigma_multiple": sigma_multiple,
+        "sample_aggregation": "median-of-3",
+    }
+
+
+def acceptance_config_dict() -> dict:
+    """The GEPA acceptance/eval config values recorded in metrics.json (t_efc5a4be)."""
+    return {
+        "gepa_time_budget_seconds": DEFAULT_GEPA_TIME_BUDGET_SECONDS,
+        "gepa_minibatch_size": DEFAULT_GEPA_MINIBATCH_SIZE,
+        "gepa_acceptance_minibatch_source": GEPA_ACCEPTANCE_MINIBATCH_SOURCE,
+        "acceptance_noise_sigma": METRIC_NOISE_SIGMA,
+        "acceptance_sigma_multiple": ACCEPTANCE_SIGMA_MULTIPLE,
+        "verbosity_penalty_mode": "relative_smooth",
+    }
+
+
+class OverCapProposalRejected(Exception):
+    """Raised inside the instruction proposer to abort an over-cap proposal.
+
+    GEPA's reflective proposer catches proposer exceptions, logs them, and
+    returns None — the iteration ends with NO candidate evaluation, so a
+    rejected over-cap proposal costs zero rollout calls (t_efc5a4be, change 4).
+    """
+
+
+class SizeCappedInstructionProposer:
+    """GEPA ProposalFn that hard-prevents over-cap candidates BEFORE evaluation
+    (t_efc5a4be, change 4).
+
+    Root cause (t_c6854d26, pipeline-verification 20260807_120902): 4 of 6
+    GEPA proposals were 55.0/56.4/83.4/52.1% over the +50% growth soft cap.
+    Each paid 0.088-0.2/example in compactness deductions and was
+    undeployable regardless of raw quality — the metric's length-budget
+    feedback only steered the NEXT proposal, so over-cap candidates kept
+    burning reflection + evaluation budget.
+
+    This proposer wraps GEPA's default reflection proposal:
+      1. propose via the default InstructionProposalSignature;
+      2. if the proposal exceeds the +50% growth cap (or the hard absolute
+         size cap), REPAIR once: re-run reflection with an explicit
+         size-violation record appended to the reflective dataset;
+      3. if still over cap, REJECT by raising OverCapProposalRejected —
+         GEPA catches it and skips the iteration before any rollout eval.
+
+    ``propose_fn`` is injectable for tests (no LM needed); None uses the
+    live reflection LM from dspy.settings (dspy's GEPA adapter invokes the
+    proposer inside ``dspy.context(lm=reflection_lm)``).
+    """
+
+    def __init__(self, baseline_body: str, config, frontmatter: Optional[str] = None,
+                 max_repairs: int = 1, propose_fn=None):
+        self.baseline_body = baseline_body or ""
+        self.config = config
+        self.frontmatter = frontmatter
+        self.max_repairs = max_repairs
+        self._propose_fn = propose_fn
+        self.stats = {"proposals": 0, "under_cap": 0, "over_cap": 0,
+                      "repaired": 0, "rejected": 0}
+
+    def _over_cap(self, text: str) -> bool:
+        base_len = max(1, len(self.baseline_body))
+        growth = len(text) / base_len - 1.0
+        if growth > self.config.max_prompt_growth:
+            return True
+        if self.frontmatter is not None:
+            full_len = len(reassemble_skill(self.frontmatter, text))
+            if full_len > self.config.max_skill_size:
+                return True
+        return False
+
+    def _default_propose(self, candidate, reflective_dataset, components_to_update):
+        from gepa.strategies.instruction_proposal import InstructionProposalSignature
+
+        lm = dspy.settings.lm
+        if lm is None:
+            raise RuntimeError("SizeCappedInstructionProposer needs a reflection LM in dspy.settings")
+
+        def lm_call(prompt: str) -> str:
+            outputs = [o if isinstance(o, str) else o["text"] for o in lm(prompt)]
+            return outputs[0]
+
+        out = {}
+        for name in components_to_update:
+            if name not in reflective_dataset or not reflective_dataset.get(name):
+                continue
+            out[name] = InstructionProposalSignature.run(
+                lm=lm_call,
+                input_dict={
+                    "current_instruction_doc": candidate[name],
+                    "dataset_with_feedback": reflective_dataset[name],
+                    "prompt_template": None,
+                },
+            )["new_instruction"]
+        return out
+
+    def _repair_dataset(self, name, reflective_dataset, over_text):
+        base_len = max(1, len(self.baseline_body))
+        growth = len(over_text) / base_len - 1.0
+        cap = self.config.max_prompt_growth
+        max_len = int(base_len * (1 + GEPA_LENGTH_BUDGET_TARGET))
+        record = {
+            "Inputs": {"note": "size-cap violation on the previous rewrite attempt"},
+            "Generated Outputs": (
+                f"The previous rewrite was {len(over_text)} chars "
+                f"({growth:+.1%} over the {base_len}-char baseline)."
+            ),
+            "Feedback": (
+                f"REJECTED — the rewrite grew the instruction by {growth:+.1%}, "
+                f"over the hard +{cap:.0%} growth cap; such a candidate can "
+                f"never be deployed regardless of quality. Rewrite the "
+                f"instruction in <= {max_len} chars: preserve every capability "
+                f"and section, merge redundant guidance, drop duplicated or "
+                f"low-signal wording, keep the wording dense."
+            ),
+        }
+        return list(reflective_dataset.get(name) or []) + [record]
+
+    def __call__(self, candidate, reflective_dataset, components_to_update):
+        propose = self._propose_fn or self._default_propose
+        new_texts = propose(candidate, reflective_dataset, components_to_update)
+        self.stats["proposals"] += 1
+        result = {}
+        for name, text in new_texts.items():
+            if not self._over_cap(text):
+                self.stats["under_cap"] += 1
+                result[name] = text
+                continue
+            self.stats["over_cap"] += 1
+            repaired = text
+            for _ in range(self.max_repairs):
+                repair_dataset = dict(reflective_dataset)
+                repair_dataset[name] = self._repair_dataset(name, reflective_dataset, repaired)
+                repaired_map = propose(candidate, repair_dataset, [name])
+                repaired = repaired_map.get(name, repaired)
+                if not self._over_cap(repaired):
+                    self.stats["repaired"] += 1
+                    break
+            if self._over_cap(repaired):
+                self.stats["rejected"] += 1
+                raise OverCapProposalRejected(
+                    f"proposal for '{name}' stayed over the +{self.config.max_prompt_growth:.0%} "
+                    f"growth cap after {self.max_repairs} repair(s) "
+                    f"({len(repaired)} chars vs baseline {len(self.baseline_body)})"
+                )
+            result[name] = repaired
+        return result
+
+
+class AcceptanceMarginRecorder:
+    """GEPA callback recording per-candidate acceptance margins (t_efc5a4be).
+
+    The live-verification evidence for the noise-aware acceptance rule:
+    every rejected candidate's (old_sum, new_sum, margin) lands in
+    metrics.json under ``candidate_margins`` so margins can be compared
+    against the noise floor instead of re-derived from logs.
+    """
+
+    def __init__(self):
+        self.candidates = []
+
+    @staticmethod
+    def _get(event, key, default=None):
+        return event.get(key, default) if hasattr(event, "get") else getattr(event, key, default)
+
+    def on_candidate_accepted(self, event):
+        self.candidates.append({
+            "iteration": self._get(event, "iteration"),
+            "accepted": True,
+            "new_score": self._get(event, "new_score"),
+        })
+
+    def on_candidate_rejected(self, event):
+        old = self._get(event, "old_score")
+        new = self._get(event, "new_score")
+        self.candidates.append({
+            "iteration": self._get(event, "iteration"),
+            "accepted": False,
+            "old_score": old,
+            "new_score": new,
+            "margin": (new - old) if (old is not None and new is not None) else None,
+            "reason": self._get(event, "reason"),
+        })
 
 # Transient API failures worth a jittered retry. Anything else (auth,
 # bad request, context length) re-raises immediately — retrying those
@@ -1021,6 +1268,8 @@ def evolve(
     # Defaults for the MIPROv2 fallback path (no GEPA stopper there).
     gepa_budget: Optional[int] = None
     gepa_stopper: Optional[GepaTimeStop] = None
+    size_proposer: Optional[SizeCappedInstructionProposer] = None
+    margin_recorder: Optional[AcceptanceMarginRecorder] = None
     try:
         # t_e94c1411: parallel rollouts + graceful GEPA-phase time stop.
         # Root cause of the recurring cron timeouts: GEPA's rollouts are
@@ -1037,16 +1286,47 @@ def evolve(
             max(120, max_budget - GEPA_TIME_BUDGET_RESERVE_SECONDS),
         )
         gepa_stopper = GepaTimeStop(gepa_budget)
+
+        # t_efc5a4be, change 1: acceptance/reflection minibatches come from
+        # the VALSET, not the trainset — the harness judges candidates on the
+        # valset (growth waiver) and holdout (deploy), so a candidate that
+        # wins its acceptance minibatch must be winning on the split that
+        # actually gates deployment (gmail-monitor: +0.058 train / -0.012 val).
+        gepa_trainset = valset if GEPA_ACCEPTANCE_MINIBATCH_SOURCE == "valset" else trainset
+        # t_efc5a4be, change 2: minibatch 3 -> 5. On 3-example minibatch SUMS
+        # the noise floor was ~0.108 — at/above 3 of the 6 raw rejection
+        # margins in pipeline-verification 20260807_120902, so the optimizer
+        # could not tell a real improvement from noise.
+        minibatch_size = min(DEFAULT_GEPA_MINIBATCH_SIZE, len(gepa_trainset))
+
+        # t_efc5a4be, change 4: hard-prevent over-cap candidates BEFORE
+        # evaluation — repair once with explicit size-violation feedback,
+        # then reject the proposal (zero rollout cost) instead of burning
+        # budget on candidates the growth gate makes undeployable.
+        size_proposer = SizeCappedInstructionProposer(
+            baseline_body=skill["body"],
+            config=config,
+            frontmatter=skill["frontmatter"],
+        )
+        # Per-candidate acceptance margins land in metrics.json
+        # (candidate_margins) as the live evidence for the 2-sigma gate.
+        margin_recorder = AcceptanceMarginRecorder()
         console.print(
             f"  GEPA budget: {gepa_budget}s wall-clock stop, "
-            f"{num_threads} parallel rollout threads"
+            f"{num_threads} parallel rollout threads, "
+            f"minibatch {minibatch_size} from {GEPA_ACCEPTANCE_MINIBATCH_SOURCE}"
         )
         optimizer = dspy.GEPA(
             metric=gepa_metric,
             reflection_lm=lm,
             max_full_evals=iterations,
             num_threads=num_threads,
-            gepa_kwargs={"stop_callbacks": gepa_stopper},
+            reflection_minibatch_size=minibatch_size,
+            instruction_proposer=size_proposer,
+            gepa_kwargs={
+                "stop_callbacks": gepa_stopper,
+                "callbacks": [margin_recorder],
+            },
         )
 
         # Pass the FROZEN valset to GEPA. Without it GEPA warns "No valset
@@ -1061,7 +1341,7 @@ def evolve(
         # optimizer's target and the guardrail's target consistent.
         optimized_module = optimizer.compile(
             baseline_module,
-            trainset=trainset,
+            trainset=gepa_trainset,
             valset=valset,
         )
     except Exception as e:
@@ -1326,6 +1606,13 @@ def evolve(
     # a local minimum worse than the default DSPy parameters, causing regression.
     # This guard discards the optimizer's output when it underperforms the baseline,
     # keeping the original skill text as the "evolved" artifact.
+    #
+    # t_efc5a4be, change 6: noise-aware deploy gate. A positive improvement
+    # that does not clear the 2-sigma noise floor of the paired mean
+    # estimator (sigma=0.063 per-example, aggregated median-of-3 samples)
+    # is indistinguishable from metric noise and is NOT deployed —
+    # sub-noise-floor "improvements" used to ship as real gains.
+    acceptance = noise_aware_acceptance(baseline_scores, evolved_scores)
     if improvement < 0:
         console.print(f"\n[yellow]⚠ Optimizer regressed ({improvement:+.3f}) — keeping baseline instead of deploying worse params[/yellow]")
         evolved_body = skill["body"]
@@ -1334,6 +1621,17 @@ def evolve(
         avg_evolved = avg_baseline
         improvement = 0.0
         console.print("  → Saved original skill text as the deployed artifact (no regression deployed)")
+    elif improvement > 0 and not acceptance["accepted"]:
+        console.print(
+            f"\n[yellow]⚠ Improvement {improvement:+.3f} is below the 2-sigma noise floor "
+            f"({acceptance['margin']:.3f} at n={acceptance['n']}) — keeping baseline "
+            f"(indistinguishable from metric noise)[/yellow]"
+        )
+        evolved_body = skill["body"]
+        evolved_full = skill["raw"]
+        avg_evolved = avg_baseline
+        improvement = 0.0
+        console.print("  → Saved original skill text as the deployed artifact (noise-gated)")
     # else: evolved_body/evolved_full already set in step 6 above
 
     # ── 9. Report results ───────────────────────────────────────────────
@@ -1390,6 +1688,13 @@ def evolve(
         "evolved_full_size": len(evolved_full),
         "train_examples": len(dataset.train),
         "val_examples": len(dataset.val),
+        # t_efc5a4be: the acceptance/eval config this run used, the noise-gate
+        # decision, the over-cap proposer counters, and the per-candidate
+        # acceptance margins (live evidence for the 2-sigma rule).
+        "acceptance_config": acceptance_config_dict(),
+        "acceptance_gate": acceptance,
+        "size_proposer_stats": size_proposer.stats if size_proposer else None,
+        "candidate_margins": margin_recorder.candidates if margin_recorder else None,
         "holdout_examples": len(dataset.holdout),
         "elapsed_seconds": elapsed,
         "constraints_passed": all_pass,

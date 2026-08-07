@@ -198,11 +198,21 @@ def _verbosity_penalty(agent_output: str, expected: str) -> float:
     verbosity — keyword overlap rises as a longer output recites more
     expected keywords, and the embedding branch adds a length bonus up to
     2x the expected length — so GEPA grew the skill body (+56.5%) to make
-    outputs longer and score higher, with no cost for the bloat. This
-    reuses the ``length_penalty`` ramp from ``DSPyFitnessScorer.score``
-    (penalty ramps once output length exceeds ~100% of expected, capped at
-    0.3): outputs at or under the expected length are free, longer outputs
-    lose up to 0.3. Returns 0 for degenerate inputs.
+    outputs longer and score higher, with no cost for the bloat.
+
+    Normalized (t_efc5a4be, change 5): the old ramp ``min(0.3, (ratio-1)*1.5)``
+    saturated at the 0.3 cap for every ratio >= 1.2, so in practice ALL
+    outputs (274/274 baseline + 15/15 candidate on pipeline-verification
+    20260807_120902) paid an identical 0.300 — a constant offset that
+    differentiated nothing, compressed the score range, and floored weak
+    examples to 0 (``max(0.0, base - 0.3)``), shrinking the effective
+    acceptance minibatch below its nominal size. The penalty is now a
+    smooth function of the output-length ratio, ``0.3 * (1 - 1/ratio)``:
+    free at/under expected length, gently rising through the operating
+    range (1.2x -> 0.05, 1.5x -> 0.10, 2x -> 0.15) and asymptotic to the
+    same 0.3 ceiling for extreme bloat (4x -> 0.225). Anti-verbosity
+    pressure is preserved (monotone increasing) without the constant-offset
+    floor effect. Returns 0 for degenerate inputs.
     """
     expected_len = len(expected.strip())
     if expected_len <= 0:
@@ -210,7 +220,7 @@ def _verbosity_penalty(agent_output: str, expected: str) -> float:
     ratio = len(agent_output.strip()) / expected_len
     if ratio <= 1.0:
         return 0.0
-    return min(0.3, (ratio - 1.0) * 1.5)
+    return 0.3 * (1.0 - 1.0 / ratio)
 
 
 def skill_fitness_metric(example: dspy.Example, prediction: dspy.Prediction, trace=None) -> float:
