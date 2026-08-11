@@ -19,7 +19,8 @@ was structurally guaranteed by config, not skill quality:
 These tests pin the fix: budget 300s (with a wall-time bound under the
 590s in-process watchdog), minibatch 5 sampled from the valset, the
 over-cap proposer (repair-once-then-reject BEFORE rollout eval), and the
-paired 2-sigma noise-aware acceptance gate.
+paired 1-sigma noise-aware acceptance gate (relaxed from 2.0 to 1.0 in
+t_20b37b5c; see TestNoiseAwareAcceptance for the relaxation rationale).
 """
 
 import types
@@ -86,9 +87,44 @@ class TestMinibatchConfig:
         assert cfg["verbosity_penalty_mode"] == "relative_smooth"
 
 
-# ── Change 6: paired 2-sigma noise-aware acceptance ──────────────────────
+# ── Change 6: paired noise-aware acceptance (default 1-sigma) ─────────────
 
 class TestNoiseAwareAcceptance:
+    def test_default_sigma_multiple_relaxed_to_1(self):
+        # t_20b37b5c requirement 2: the noise-aware gate default is relaxed from
+        # 2.0 to 1.0 so sub-noise genuine gains (e.g. short-form-video mean_delta
+        # 0.042 in the 6th +0.000 run) can clear the gate on the larger,
+        # lower-variance valset (>=25/12/13). Previously margin 2*sigma/sqrt(5)
+        # ~= 0.056 sat above the observed 0.042, rejecting every genuine rewrite.
+        assert ACCEPTANCE_SIGMA_MULTIPLE == 1.0
+
+    def test_short_form_video_magnitude_clears_relaxed_gate_on_larger_valset(self):
+        # t_20b37b5c: on the enlarged valset (n=12), a candidate improving by a
+        # genuine sub-noise gain (mean_delta 0.025, representative of the
+        # short-form-video magnitude observed in the 6th +0.000 run) now clears
+        # the 1-sigma floor margin (1.0*0.063/sqrt(12) ~= 0.018). This is exactly
+        # the case that was wrongly rejected at the old 2-sigma gate (margin
+        # ~0.036 > 0.025).
+        n = 12  # enlarged valset size
+        gate = noise_aware_acceptance(
+            [0.50] * n, [0.525] * n,
+            sigma_multiple=ACCEPTANCE_SIGMA_MULTIPLE,
+        )
+        assert gate["accepted"] is True
+        assert gate["reason"] == "margin_above_noise_floor"
+
+    def test_same_gain_still_rejected_at_old_2sigma(self):
+        # Regression guard: the SAME 0.025 gain at n=12 would NOT have cleared
+        # the pre-remediation 2-sigma gate (margin ~0.036 > 0.025) — proving the
+        # relaxation is what unlocked it for sub-noise genuine improvements.
+        n = 12
+        gate = noise_aware_acceptance(
+            [0.50] * n, [0.525] * n,
+            sigma_multiple=2.0,
+        )
+        assert gate["accepted"] is False
+        assert gate["margin"] == pytest.approx(2.0 * METRIC_NOISE_SIGMA / n ** 0.5)
+
     def test_clear_improvement_accepted(self):
         # mean delta 0.20 >> 2-sigma floor (~0.084 at n=5), median positive.
         gate = noise_aware_acceptance([0.5] * 5, [0.7] * 5)

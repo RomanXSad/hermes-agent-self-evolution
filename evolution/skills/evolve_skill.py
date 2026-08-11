@@ -544,7 +544,7 @@ GEPA_REPORT_PHASE_SECONDS = 10        # validate + report + metrics write
 DEFAULT_GEPA_MINIBATCH_SIZE = 5        # was dspy default 3 (changes 1+2)
 GEPA_ACCEPTANCE_MINIBATCH_SOURCE = "valset"  # sample acceptance minibatches from valset, not trainset
 METRIC_NOISE_SIGMA = 0.063             # per-example metric noise, mean of measured 0.043-0.078 (t_c6854d26)
-ACCEPTANCE_SIGMA_MULTIPLE = 2.0        # change 6: deploy requires a >2-sigma margin
+ACCEPTANCE_SIGMA_MULTIPLE = 1.0        # change 6 (t_20b37b5c): relaxed 2.0 -> 1.0 so sub-noise genuine gains on a larger valset (>=25/12/13) can clear the gate
 
 
 def noise_aware_acceptance(
@@ -1085,6 +1085,7 @@ def evolve(
     holdout_samples: int = 3,
     num_threads: int = DEFAULT_GEPA_NUM_THREADS,
     gepa_time_budget: Optional[int] = None,
+    acceptance_sigma_multiple: Optional[float] = None,
 ):
     """Main evolution function — orchestrates the full optimization loop."""
     _seed = seed if seed is not None else 42
@@ -1612,7 +1613,11 @@ def evolve(
     # estimator (sigma=0.063 per-example, aggregated median-of-3 samples)
     # is indistinguishable from metric noise and is NOT deployed —
     # sub-noise-floor "improvements" used to ship as real gains.
-    acceptance = noise_aware_acceptance(baseline_scores, evolved_scores)
+    acceptance = noise_aware_acceptance(
+        baseline_scores,
+        evolved_scores,
+        sigma_multiple=acceptance_sigma_multiple if acceptance_sigma_multiple is not None else ACCEPTANCE_SIGMA_MULTIPLE,
+    )
     if improvement < 0:
         console.print(f"\n[yellow]⚠ Optimizer regressed ({improvement:+.3f}) — keeping baseline instead of deploying worse params[/yellow]")
         evolved_body = skill["body"]
@@ -1747,7 +1752,11 @@ def evolve(
               help="Wall-clock budget for the GEPA phase in seconds; at expiry the optimizer "
                    "stops gracefully with the best candidate so far "
                    "(default: max_budget - reserve)")
-def main(skill, iterations, eval_source, dataset_path, optimizer_model, eval_model, hermes_repo, run_tests, dry_run, seed, max_budget, holdout_samples, num_threads, gepa_time_budget):
+@click.option("--acceptance-sigma-multiple", default=None, type=float,
+              help="Noise-aware acceptance threshold as a multiple of the per-example metric sigma. "
+                   "Lower lets sub-noise genuine gains clear the deploy gate on a low-variance valset. "
+                   f"(default: {ACCEPTANCE_SIGMA_MULTIPLE})")
+def main(skill, iterations, eval_source, dataset_path, optimizer_model, eval_model, hermes_repo, run_tests, dry_run, seed, max_budget, holdout_samples, num_threads, gepa_time_budget, acceptance_sigma_multiple):
     """Evolve a Hermes Agent skill using DSPy + GEPA optimization."""
     evolve(
         skill_name=skill,
@@ -1764,6 +1773,7 @@ def main(skill, iterations, eval_source, dataset_path, optimizer_model, eval_mod
         holdout_samples=holdout_samples,
         num_threads=num_threads,
         gepa_time_budget=gepa_time_budget,
+        acceptance_sigma_multiple=acceptance_sigma_multiple,
     )
 
 
