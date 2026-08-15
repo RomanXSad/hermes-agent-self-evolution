@@ -17,10 +17,12 @@ was structurally guaranteed by config, not skill quality:
   6. sub-noise-floor "improvements" could ship as real gains.
 
 These tests pin the fix: budget 300s (with a wall-time bound under the
-590s in-process watchdog), minibatch 5 sampled from the valset, the
-over-cap proposer (repair-once-then-reject BEFORE rollout eval), and the
-paired 1-sigma noise-aware acceptance gate (relaxed from 2.0 to 1.0 in
-t_20b37b5c; see TestNoiseAwareAcceptance for the relaxation rationale).
+590s in-process watchdog), minibatch 12 (the full valset; raised from 5 in
+t_25833986 after a 5-example minibatch accepted a candidate that regressed
+on the n=13 deploy gate) sampled from the valset, the over-cap proposer
+(repair-once-then-reject BEFORE rollout eval), and the paired 1-sigma
+noise-aware acceptance gate (relaxed from 2.0 to 1.0 in t_20b37b5c; see
+TestNoiseAwareAcceptance for the relaxation rationale).
 """
 
 import types
@@ -68,11 +70,14 @@ class TestGepaTimeBudget:
         assert DEFAULT_GEPA_TIME_BUDGET_SECONDS + GEPA_TIME_BUDGET_RESERVE_SECONDS <= 600
 
 
-# ── Changes 1+2: valset minibatches, size 5 ──────────────────────────────
+# ── Changes 1+2: valset minibatches, size 12 (full valset) ──────────────
 
 class TestMinibatchConfig:
-    def test_minibatch_size_is_5(self):
-        assert DEFAULT_GEPA_MINIBATCH_SIZE == 5
+    def test_minibatch_size_is_full_valset(self):
+        # t_25833986: 5-example minibatches accepted candidates that regressed
+        # on the n=13 deploy gate (short-form-video 20260816_001107); the
+        # minibatch now covers the FULL 12-example valset (25/12/13 dataset).
+        assert DEFAULT_GEPA_MINIBATCH_SIZE == 12
 
     def test_acceptance_minibatches_from_valset(self):
         assert GEPA_ACCEPTANCE_MINIBATCH_SOURCE == "valset"
@@ -80,7 +85,7 @@ class TestMinibatchConfig:
     def test_config_recorded_in_metrics(self):
         cfg = acceptance_config_dict()
         assert cfg["gepa_time_budget_seconds"] == 300
-        assert cfg["gepa_minibatch_size"] == 5
+        assert cfg["gepa_minibatch_size"] == 12
         assert cfg["gepa_acceptance_minibatch_source"] == "valset"
         assert cfg["acceptance_noise_sigma"] == METRIC_NOISE_SIGMA
         assert cfg["acceptance_sigma_multiple"] == ACCEPTANCE_SIGMA_MULTIPLE

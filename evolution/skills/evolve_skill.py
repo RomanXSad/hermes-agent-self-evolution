@@ -541,7 +541,7 @@ GEPA_REPORT_PHASE_SECONDS = 10        # validate + report + metrics write
 #   * 4/6 candidates were 52-83% over the +50% growth cap and paid
 #     0.088-0.2/example compactness deductions — undeployable by design;
 #   * the verbosity penalty was a constant -0.300 on every output.
-DEFAULT_GEPA_MINIBATCH_SIZE = 5        # was dspy default 3 (changes 1+2)
+DEFAULT_GEPA_MINIBATCH_SIZE = 12       # t_25833986: full valset (25/12/13 dataset) — a 5-example minibatch accepted candidates that regressed on the n=13 deploy gate (run 20260816_001107: accepted +0.04 minibatch, mean_delta -0.061 at gate)
 GEPA_ACCEPTANCE_MINIBATCH_SOURCE = "valset"  # sample acceptance minibatches from valset, not trainset
 METRIC_NOISE_SIGMA = 0.063             # per-example metric noise, mean of measured 0.043-0.078 (t_c6854d26)
 ACCEPTANCE_SIGMA_MULTIPLE = 1.0        # change 6 (t_20b37b5c): relaxed 2.0 -> 1.0 so sub-noise genuine gains on a larger valset (>=25/12/13) can clear the gate
@@ -1294,10 +1294,16 @@ def evolve(
         # wins its acceptance minibatch must be winning on the split that
         # actually gates deployment (gmail-monitor: +0.058 train / -0.012 val).
         gepa_trainset = valset if GEPA_ACCEPTANCE_MINIBATCH_SOURCE == "valset" else trainset
-        # t_efc5a4be, change 2: minibatch 3 -> 5. On 3-example minibatch SUMS
-        # the noise floor was ~0.108 — at/above 3 of the 6 raw rejection
-        # margins in pipeline-verification 20260807_120902, so the optimizer
-        # could not tell a real improvement from noise.
+        # t_efc5a4be, change 2 + t_25833986: minibatch 5 -> 12 (full valset).
+        # On 3-example minibatch SUMS the noise floor was ~0.108 — at/above 3
+        # of the 6 raw rejection margins in pipeline-verification 20260807_120902,
+        # so the optimizer could not tell a real improvement from noise. The
+        # 5-example size still let candidates win a subsample while regressing
+        # on the n=13 deploy gate (short-form-video 20260816_001107: iter-2
+        # accepted +0.04 on minibatch, mean_delta -0.061 at the gate), so the
+        # acceptance minibatch now covers the FULL valset — same sample the
+        # harness scores candidates on (valset Pareto) and the deploy gate's
+        # closest analog before the holdout.
         minibatch_size = min(DEFAULT_GEPA_MINIBATCH_SIZE, len(gepa_trainset))
 
         # t_efc5a4be, change 4: hard-prevent over-cap candidates BEFORE
