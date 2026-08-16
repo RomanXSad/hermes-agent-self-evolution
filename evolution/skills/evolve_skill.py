@@ -1073,7 +1073,7 @@ def make_lm(model: str, *, cache: bool = True) -> dspy.LM:
 # the metric and model VERSIONS, so a metric or model change never
 # invalidated entries. The key now carries a schema tag, the metric
 # implementation+model identity, and a model-version component.
-HOLDOUT_CACHE_KEY_SCHEMA = "v2"
+HOLDOUT_CACHE_KEY_SCHEMA = "v3"
 
 # Operator pin for the eval-model VERSION. The model NAME (e.g.
 # deepseek/deepseek-chat) is already in the key, but providers like DeepSeek
@@ -1124,7 +1124,8 @@ def _load_score_cache(cache_path: Path, fresh: bool) -> dict:
 def _holdout_cache_key(model: str, skill_hash: str, program: str,
                        task_input: str, sample_idx: int,
                        program_text: str = "", metric_version: str = "",
-                       model_version: str = "") -> str:
+                       model_version: str = "",
+                       expected_behavior: str = "") -> str:
     """Stable cache key for one holdout score.
 
     Includes the skill-body hash so a baseline change invalidates holdout
@@ -1147,10 +1148,18 @@ def _holdout_cache_key(model: str, skill_hash: str, program: str,
     implementation + embedding model id) and the eval MODEL VERSION, so a
     metric change OR a model change invalidates stale entries. The leading
     schema tag makes future schema bumps explicit.
+
+    t_eb2bf109 (schema v3): the key ALSO carries expected_behavior. The
+    dataset rebuild rewrote every rubric while keeping many task_inputs
+    identical, so a task_input-only key would replay OLD-rubric scores
+    under the NEW dataset (the exact stale-score class this repo fought in
+    t_abfbebb2 / t_e3ae2041). A rubric-content change now invalidates every
+    affected entry.
     """
     text_hash = hashlib.md5((program_text or "").encode("utf-8")).hexdigest()[:12]
     raw = (f"{HOLDOUT_CACHE_KEY_SCHEMA}|{model}|{skill_hash}|{program}|"
-           f"{text_hash}|{metric_version}|{model_version}|{task_input}|{sample_idx}")
+           f"{text_hash}|{metric_version}|{model_version}|{task_input}|"
+           f"{expected_behavior}|{sample_idx}")
     return hashlib.md5(raw.encode("utf-8")).hexdigest()
 
 
@@ -1918,6 +1927,7 @@ def evolve(
             ),
             metric_version=metric_cache_key_version,
             model_version=model_version,
+            expected_behavior=getattr(ex, "expected_behavior", "") or "",
         )
 
         holdout_result = None

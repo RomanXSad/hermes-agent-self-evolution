@@ -225,17 +225,40 @@ class TestHoldoutScoreCache:
     def test_cache_key_schema_tag(self):
         # t_e3ae2041: the schema tag is part of the key, so a future schema
         # bump invalidates every entry written under the old schema even if
-        # all other components are identical.
-        assert HOLDOUT_CACHE_KEY_SCHEMA == "v2"
+        # all other components are identical. v3 (t_eb2bf109): the rubric
+        # content joined the key.
+        assert HOLDOUT_CACHE_KEY_SCHEMA == "v3"
         k1 = _holdout_cache_key("deepseek/deepseek-chat", "abc123", "baseline", "task 1", 0)
         # Simulate an entry written under the pre-versioning schema (no tag,
         # no metric/model versions): the raw pre-v2 string differs, so its
-        # md5 can never equal a v2 key.
+        # md5 can never equal a v3 key.
         legacy_raw = "deepseek/deepseek-chat|abc123|baseline|%s|task 1|0" % (
             hashlib.md5(b"").hexdigest()[:12],
         )
         legacy = hashlib.md5(legacy_raw.encode("utf-8")).hexdigest()
         assert k1 != legacy
+
+    def test_cache_key_carries_expected_behavior(self):
+        # t_eb2bf109: the dataset rebuild rewrote every rubric while keeping
+        # many task_inputs identical — a task_input-only key would replay
+        # OLD-rubric scores under the NEW dataset. The key must invalidate
+        # on a rubric-content change and stay stable for identical rubrics.
+        def key(rubric: str = "") -> str:
+            return _holdout_cache_key(
+                "deepseek/deepseek-chat", "abc123", "baseline",
+                "what's on the board right now", 0,
+                metric_version="1:sentence-transformers/all-MiniLM-L6-v2",
+                model_version="unknown",
+                expected_behavior=rubric,
+            )
+        k_same_a = key("rubric A")
+        k_same_b = key("rubric A")
+        k_new = key("rubric B (independent rewrite)")
+        assert k_same_a == k_same_b
+        assert k_same_a != k_new
+        # Old callers (no rubric) must not collide with rubric-carrying keys.
+        k_legacy = key()
+        assert k_legacy != k_same_a
 
     def test_model_version_env_pin(self, monkeypatch):
         # t_e3ae2041: EVOLVE_MODEL_VERSION pins the model-version component
