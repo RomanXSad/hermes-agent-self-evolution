@@ -20,9 +20,11 @@ These tests pin the fix: budget 300s (with a wall-time bound under the
 590s in-process watchdog), minibatch 12 (the full valset; raised from 5 in
 t_25833986 after a 5-example minibatch accepted a candidate that regressed
 on the n=13 deploy gate) sampled from the valset, the over-cap proposer
-(repair-once-then-reject BEFORE rollout eval), and the paired 1-sigma
-noise-aware acceptance gate (relaxed from 2.0 to 1.0 in t_20b37b5c; see
-TestNoiseAwareAcceptance for the relaxation rationale).
+(repair-once-then-reject BEFORE rollout eval), and the paired 2-sigma
+noise-aware acceptance gate (RESTORED to 2.0 in t_d39a8101 after the
+1.0 relaxation in t_20b37b5c let a noise-level web-research delta pass)
+plus an outlier-concentration check (t_d39a8101) that rejects a mean
+delta carried by a single example.
 """
 
 import types
@@ -95,40 +97,14 @@ class TestMinibatchConfig:
 # ── Change 6: paired noise-aware acceptance (default 1-sigma) ─────────────
 
 class TestNoiseAwareAcceptance:
-    def test_default_sigma_multiple_relaxed_to_1(self):
-        # t_20b37b5c requirement 2: the noise-aware gate default is relaxed from
-        # 2.0 to 1.0 so sub-noise genuine gains (e.g. short-form-video mean_delta
-        # 0.042 in the 6th +0.000 run) can clear the gate on the larger,
-        # lower-variance valset (>=25/12/13). Previously margin 2*sigma/sqrt(5)
-        # ~= 0.056 sat above the observed 0.042, rejecting every genuine rewrite.
-        assert ACCEPTANCE_SIGMA_MULTIPLE == 1.0
-
-    def test_short_form_video_magnitude_clears_relaxed_gate_on_larger_valset(self):
-        # t_20b37b5c: on the enlarged valset (n=12), a candidate improving by a
-        # genuine sub-noise gain (mean_delta 0.025, representative of the
-        # short-form-video magnitude observed in the 6th +0.000 run) now clears
-        # the 1-sigma floor margin (1.0*0.063/sqrt(12) ~= 0.018). This is exactly
-        # the case that was wrongly rejected at the old 2-sigma gate (margin
-        # ~0.036 > 0.025).
-        n = 12  # enlarged valset size
-        gate = noise_aware_acceptance(
-            [0.50] * n, [0.525] * n,
-            sigma_multiple=ACCEPTANCE_SIGMA_MULTIPLE,
-        )
-        assert gate["accepted"] is True
-        assert gate["reason"] == "margin_above_noise_floor"
-
-    def test_same_gain_still_rejected_at_old_2sigma(self):
-        # Regression guard: the SAME 0.025 gain at n=12 would NOT have cleared
-        # the pre-remediation 2-sigma gate (margin ~0.036 > 0.025) — proving the
-        # relaxation is what unlocked it for sub-noise genuine improvements.
-        n = 12
-        gate = noise_aware_acceptance(
-            [0.50] * n, [0.525] * n,
-            sigma_multiple=2.0,
-        )
-        assert gate["accepted"] is False
-        assert gate["margin"] == pytest.approx(2.0 * METRIC_NOISE_SIGMA / n ** 0.5)
+    def test_default_sigma_multiple_restored_to_2(self):
+        # t_d39a8101: the gate default is RESTORED to 2.0 (was relaxed 2.0->1.0
+        # in t_20b37b5c). Web-research 20260817_040746 passed the relaxed 1-sigma
+        # gate (margin 0.0129) with mean delta +0.0153 — which FAILS the original
+        # 2-sigma rule (margin 0.0257) and is 100% driven by one holdout outlier.
+        # Sub-noise gains must be demonstrated on a larger/lower-variance valset,
+        # not by lowering the noise floor.
+        assert ACCEPTANCE_SIGMA_MULTIPLE == 2.0
 
     def test_clear_improvement_accepted(self):
         # mean delta 0.20 >> 2-sigma floor (~0.084 at n=5), median positive.
@@ -166,6 +142,34 @@ class TestNoiseAwareAcceptance:
     def test_regression_rejected(self):
         gate = noise_aware_acceptance([0.6] * 5, [0.5] * 5)
         assert gate["accepted"] is False
+
+    def test_outlier_concentration_rejects_positive_median(self):
+        # t_d39a8101 / t_fb14c281 signature: mean delta is ~100% one example
+        # even though the median is positive. Reproduces web-research
+        # 20260817_040746 (mean +0.0153, one +0.3669 example, rest ~0).
+        # 24 examples: one +0.3669, 23 * 0.0 -> mean +0.0153, median 0.0,
+        # outlier_concentration = 0.3669 / 0.3669 = 1.0 >= 0.99.
+        deltas = [0.3669] + [0.0] * 23
+        gate = noise_aware_acceptance(
+            [0.5] * 24,
+            [0.5 + d for d in deltas],
+        )
+        assert gate["outlier_concentration"] >= 0.99
+        assert gate["outlier_rejected"] is True
+        assert gate["accepted"] is False
+        assert gate["reason"] == "outlier_concentration"
+
+    def test_outlier_concentration_threshold_boundary(self):
+        # A single example at exactly 98% of the summed |deltas| passes the
+        # concentration check (still gated by the 2-sigma floor).
+        # deltas: one 0.98, 49 x 0.02 -> sum_abs 1.96, max 0.98 -> 0.5
+        deltas = [0.98] + [0.02] * 49
+        gate = noise_aware_acceptance(
+            [0.5] * 50,
+            [0.5 + d for d in deltas],
+        )
+        assert gate["outlier_concentration"] == pytest.approx(0.5)
+        assert gate["outlier_rejected"] is False
 
     def test_no_scores_is_rejected_not_crash(self):
         gate = noise_aware_acceptance([], [])

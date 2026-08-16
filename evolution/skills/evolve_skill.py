@@ -552,7 +552,19 @@ GEPA_REPORT_PHASE_SECONDS = 10        # validate + report + metrics write
 DEFAULT_GEPA_MINIBATCH_SIZE = 12       # t_25833986: full valset (25/12/13 dataset) — a 5-example minibatch accepted candidates that regressed on the n=13 deploy gate (run 20260816_001107: accepted +0.04 minibatch, mean_delta -0.061 at gate)
 GEPA_ACCEPTANCE_MINIBATCH_SOURCE = "valset"  # sample acceptance minibatches from valset, not trainset
 METRIC_NOISE_SIGMA = 0.063             # per-example metric noise, mean of measured 0.043-0.078 (t_c6854d26)
-ACCEPTANCE_SIGMA_MULTIPLE = 1.0        # change 6 (t_20b37b5c): relaxed 2.0 -> 1.0 so sub-noise genuine gains on a larger valset (>=25/12/13) can clear the gate
+# t_d39a8101: RESTORED 2.0 (was relaxed 2.0->1.0 in t_20b37b5c). The web-research
+# run 20260817_040746 passed the relaxed 1-sigma gate (margin 0.0129) with mean
+# delta +0.0153 that FAILS the original 2-sigma rule (margin 0.0257) and is 100%
+# driven by one holdout outlier — the relaxation made the gate accept noise.
+# Sub-noise genuine gains must be demonstrated on a larger/lower-variance
+# valset, not by lowering the noise floor.
+ACCEPTANCE_SIGMA_MULTIPLE = 2.0
+# t_d39a8101: reject candidates whose mean delta is carried by a SINGLE example
+# (outlier concentration). t_fb14c281: 100% of web-research's +0.0153 mean came
+# from one +0.3669 holdout example; removing it left ~0.0000. A mean delta that
+# is ~all one example is not evidence of a skill-wide improvement even when the
+# median guard passes (median can be positive while the gain is illusory).
+OUTLIER_CONCENTRATION_THRESHOLD = 0.99  # reject when max|delta| >= 99% of sum|deltas|
 
 
 def noise_aware_acceptance(
@@ -569,7 +581,12 @@ def noise_aware_acceptance(
     when the mean delta exceeds ``sigma_multiple * sigma / sqrt(n)`` — the
     2-sigma noise floor of the mean estimator — AND the median delta is
     positive (a single outlier example cannot carry the decision).
-    Sub-noise-floor improvements can no longer flip a rejection.
+
+    t_d39a8101: additionally rejects when the mean delta is concentrated in
+    a SINGLE example (outlier concentration >= OUTLIER_CONCENTRATION_THRESHOLD
+    of the summed |deltas|). The median guard alone is insufficient: web-
+    research 20260817_040746 had a positive median while 100% of the mean
+    delta came from one +0.3669 holdout example (t_fb14c281).
     """
     n = min(len(baseline_scores), len(candidate_scores))
     if n == 0:
@@ -582,10 +599,19 @@ def noise_aware_acceptance(
     deltas = [c - b for b, c in zip(baseline_scores[:n], candidate_scores[:n])]
     mean_delta = sum(deltas) / n
     median_delta = statistics.median(deltas)
-    accepted = mean_delta > margin and median_delta > 0
+    # Outlier-concentration check (t_d39a8101): one example carrying ~all of
+    # the summed |deltas| means the mean is not a skill-wide signal.
+    sum_abs = sum(abs(d) for d in deltas)
+    max_abs = max((abs(d) for d in deltas), default=0.0)
+    outlier_concentration = (max_abs / sum_abs) if sum_abs > 0 else 0.0
+    outlier_rejected = outlier_concentration >= OUTLIER_CONCENTRATION_THRESHOLD
+    accepted = (mean_delta > margin and median_delta > 0 and not outlier_rejected)
     return {
         "accepted": accepted,
-        "reason": "margin_above_noise_floor" if accepted else "below_noise_floor",
+        "reason": ("outlier_concentration" if outlier_rejected else
+                   "margin_above_noise_floor" if accepted else
+                   "below_noise_floor" if mean_delta <= margin else
+                   "median_not_positive"),
         "n": n,
         "mean_delta": mean_delta,
         "median_delta": median_delta,
@@ -593,6 +619,8 @@ def noise_aware_acceptance(
         "sigma": sigma,
         "sigma_multiple": sigma_multiple,
         "sample_aggregation": "median-of-3",
+        "outlier_concentration": outlier_concentration,
+        "outlier_rejected": outlier_rejected,
     }
 
 
