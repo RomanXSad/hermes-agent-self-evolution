@@ -99,6 +99,28 @@ def current_metric_id() -> str:
     return EMBEDDING_MODEL_NAME
 
 
+# Metric IMPLEMENTATION version (t_e3ae2041). Bump whenever
+# skill_fitness_metric's scoring SEMANTICS change in a way that makes scores
+# incomparable with earlier runs — blend weights, penalty formulas, scoring
+# branches. The embedding model id (current_metric_id) is the metric's MODEL;
+# this constant is the metric's IMPLEMENTATION version. Both ride in the
+# holdout cache key, so either a semantic change or an embedding-model change
+# invalidates every stale cached score.
+METRIC_IMPL_VERSION = "1"
+
+
+def metric_cache_component() -> str:
+    """Metric identity for holdout cache keys: impl version + embedding model id.
+
+    e.g. ``1:sentence-transformers/all-MiniLM-L6-v2``. Carried in the
+    holdout cache key (t_e3ae2041) so scores computed by one metric
+    definition are never replayed under another. The keyword-overlap
+    fallback is fatal (t_abfbebb2), so this always names the embedding
+    metric when it returns.
+    """
+    return f"{METRIC_IMPL_VERSION}:{current_metric_id()}"
+
+
 def _embedding_similarity(expected: str, actual: str) -> float:
     """Compute cosine similarity between expected and actual embeddings.
 

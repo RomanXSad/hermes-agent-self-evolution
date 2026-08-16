@@ -46,6 +46,7 @@ from evolution.core.external_importers import build_dataset_from_external
 from evolution.core.fitness import (
     FitnessMetricError,
     current_metric_id,
+    metric_cache_component,
     skill_fitness_metric,
     LLMJudge,
     FitnessScore,
@@ -774,6 +775,186 @@ class AcceptanceMarginRecorder:
             "reason": self._get(event, "reason"),
         })
 
+# ── LLM cost accounting (t_686b72e6) ─────────────────────────────────────
+# Reported evolution cost used to be a duration formula (cron: $0.005/s),
+# which is not auditable: a cache-replay run (0 live LLM calls) "cost" the
+# same as a full live run. From here metrics.json carries REAL usage
+# captured via a litellm success callback — live calls + prompt/completion
+# tokens (including deepseek prompt-cache hits) and a measured USD cost
+# computed from the single PRICE table below. The duration formula stays,
+# labeled cost_usd_duration_approx, as the fallback; a documented estimate
+# (live calls x avg tokens x price) is labeled cost_usd_estimated.
+#
+# Single source of truth for provider pricing — USD per 1M tokens.
+# deepseek-chat (V3.x): https://api-docs.deepseek.com/quick_start/pricing
+# Input splits cache hits from misses; deepseek reports cached input tokens
+# via usage.prompt_tokens_details.cached_tokens.
+LLM_PRICES = {
+    "deepseek/deepseek-chat": {
+        "input_per_1m": 0.27,             # cache miss
+        "input_cache_hit_per_1m": 0.07,   # server-side prompt cache hit
+        "output_per_1m": 1.10,
+    },
+}
+# Unknown models fall back to deepseek-chat's rates so a price-table miss
+# degrades to a documented estimate, never a crash.
+DEFAULT_LLM_PRICE = LLM_PRICES["deepseek/deepseek-chat"]
+# Estimate fallback (only when usage capture is unavailable): average tokens
+# per live call, ~60/40 prompt/completion split on deepseek-chat eval calls.
+AVG_TOKENS_PER_CALL_ESTIMATE = 1500
+ESTIMATED_PROMPT_SPLIT = 0.6
+
+
+class UsageTracker:
+    """Accumulate live LLM usage via a litellm success callback (t_686b72e6).
+
+    litellm invokes plain callables as ``callback(kwargs, response,
+    start_time, end_time)`` after every live completion. dspy's own
+    request cache serves hits WITHOUT reaching litellm, so only real API
+    calls are counted — a full cache-replay run reports 0 calls / $0.00,
+    which is the auditable truth this ticket exists to surface.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.live_calls = 0
+        self.prompt_tokens = 0
+        self.prompt_tokens_cached = 0
+        self.completion_tokens = 0
+        self.total_tokens = 0
+        self.by_model = {}
+
+    def on_success(self, kwargs, completion_response, start_time, end_time):
+        """litellm success-callback entry point. Never raises."""
+        try:
+            usage = getattr(completion_response, "usage", None)
+            if usage is None:
+                return
+            model = (kwargs or {}).get("model") or "unknown"
+            prompt = int(getattr(usage, "prompt_tokens", 0) or 0)
+            completion = int(getattr(usage, "completion_tokens", 0) or 0)
+            cached = 0
+            details = getattr(usage, "prompt_tokens_details", None)
+            if details is not None:
+                cached = int(getattr(details, "cached_tokens", 0) or 0)
+            with self._lock:
+                self.live_calls += 1
+                self.prompt_tokens += prompt
+                self.prompt_tokens_cached += cached
+                self.completion_tokens += completion
+                self.total_tokens += prompt + completion
+                m = self.by_model.setdefault(model, {
+                    "live_calls": 0, "prompt_tokens": 0,
+                    "prompt_tokens_cached": 0, "completion_tokens": 0,
+                })
+                m["live_calls"] += 1
+                m["prompt_tokens"] += prompt
+                m["prompt_tokens_cached"] += cached
+                m["completion_tokens"] += completion
+        except Exception:
+            # Accounting must never break an evolution run.
+            pass
+
+    def snapshot(self) -> dict:
+        """Thread-safe copy of the accumulated usage."""
+        with self._lock:
+            return {
+                "live_calls": self.live_calls,
+                "prompt_tokens": self.prompt_tokens,
+                "prompt_tokens_cached": self.prompt_tokens_cached,
+                "completion_tokens": self.completion_tokens,
+                "total_tokens": self.total_tokens,
+                "by_model": {k: dict(v) for k, v in self.by_model.items()},
+            }
+
+    def cost_usd(self, prices: Optional[dict] = None) -> float:
+        """Measured USD cost from accumulated usage + the PRICE table."""
+        prices = prices if prices is not None else LLM_PRICES
+        total = 0.0
+        for model, stat in self.by_model.items():
+            p = prices.get(model) or DEFAULT_LLM_PRICE
+            cached = stat["prompt_tokens_cached"]
+            uncached = max(0, stat["prompt_tokens"] - cached)
+            total += uncached * p["input_per_1m"] / 1_000_000
+            total += cached * p.get("input_cache_hit_per_1m", p["input_per_1m"]) / 1_000_000
+            total += stat["completion_tokens"] * p["output_per_1m"] / 1_000_000
+        return round(total, 6)
+
+
+def register_usage_tracker(tracker: UsageTracker) -> bool:
+    """Attach *tracker* to litellm's global success callbacks.
+
+    Returns True when litellm is available and the callback registered;
+    False when it isn't (the caller then falls back to a documented
+    estimate).
+    """
+    try:
+        import litellm
+    except Exception:
+        return False
+    try:
+        manager = getattr(litellm, "logging_callback_manager", None)
+        if manager is not None and hasattr(manager, "add_litellm_success_callback"):
+            manager.add_litellm_success_callback(tracker.on_success)
+        elif tracker.on_success not in litellm.success_callback:
+            litellm.success_callback.append(tracker.on_success)
+        return True
+    except Exception:
+        return False
+
+
+def build_cost_accounting_metrics(
+    tracker: UsageTracker,
+    usage_captured: bool,
+    elapsed_seconds: float,
+    holdout_calls_made: int = 0,
+) -> dict:
+    """Assemble the cost/usage block for metrics.json (t_686b72e6).
+
+    Three distinguishable cost fields:
+      cost_usd_measured         — real tokens x PRICE table (0.0 for a
+                                  cache-replay run with 0 live calls)
+      cost_usd_estimated        — documented estimate, only when usage
+                                  capture was unavailable: live_calls x
+                                  AVG_TOKENS_PER_CALL_ESTIMATE x price
+                                  (60/40 prompt/completion split)
+      cost_usd_duration_approx  — legacy duration formula (fallback only)
+    plus the raw token counts and the price table the measured value uses.
+    """
+    usage = tracker.snapshot()
+    duration_approx = round(max(elapsed_seconds * 0.005, 0.3), 2)
+    if usage_captured:
+        measured = tracker.cost_usd()
+        estimated = None
+        cost_source = "measured"
+        formula = "sum(prompt/completion tokens x LLM_PRICES per-1M rates)"
+    else:
+        measured = None
+        live_calls = usage["live_calls"] or holdout_calls_made or 0
+        p = DEFAULT_LLM_PRICE
+        est_input = live_calls * AVG_TOKENS_PER_CALL_ESTIMATE * ESTIMATED_PROMPT_SPLIT
+        est_output = live_calls * AVG_TOKENS_PER_CALL_ESTIMATE * (1 - ESTIMATED_PROMPT_SPLIT)
+        estimated = round(
+            (est_input * p["input_per_1m"] + est_output * p["output_per_1m"]) / 1_000_000,
+            6,
+        )
+        cost_source = "estimated"
+        formula = (
+            f"live_calls x {AVG_TOKENS_PER_CALL_ESTIMATE} tokens/call x price "
+            f"({ESTIMATED_PROMPT_SPLIT:.0%} prompt / {1 - ESTIMATED_PROMPT_SPLIT:.0%} "
+            f"completion split) — usage capture unavailable"
+        )
+    return {
+        "usage": usage,
+        "cost_usd_measured": measured,
+        "cost_usd_estimated": estimated,
+        "cost_usd_duration_approx": duration_approx,
+        "cost_source": cost_source,
+        "cost_formula": formula,
+        "price_table": LLM_PRICES,
+    }
+
+
 # Transient API failures worth a jittered retry. Anything else (auth,
 # bad request, context length) re-raises immediately — retrying those
 # just burns budget.
@@ -833,7 +1014,7 @@ class JitteredRetryLM(dspy.LM):
         raise last_exc
 
 
-def make_lm(model: str) -> dspy.LM:
+def make_lm(model: str, *, cache: bool = True) -> dspy.LM:
     """Build a dspy.LM with a bounded per-call timeout and retry budget.
 
     dspy/litellm defaults allow a single stalled call to hang for 600s+ with
@@ -842,13 +1023,75 @@ def make_lm(model: str) -> dspy.LM:
     rather than burn the budget and get SIGKILLed with no output. Retries on
     transient errors use jittered exponential backoff so parallel GEPA
     rollouts don't re-collide on rate limits (t_e94c1411).
+
+    ``cache=False`` (t_e3ae2041, --fresh) disables dspy's request cache
+    (memory + disk) for this LM, forcing every call live — verification
+    runs must not replay ~/.dspy_cache entries.
     """
-    return JitteredRetryLM(model, timeout_s=DEFAULT_LLM_TIMEOUT_SECONDS)
+    return JitteredRetryLM(model, timeout_s=DEFAULT_LLM_TIMEOUT_SECONDS,
+                           cache=cache)
+
+
+# ── Holdout cache-key versioning (t_e3ae2041) ────────────────────────────
+# The Aug 2026 short-form-video run (20260816_160803) replayed 78/78 stale
+# cached scores: 0 live holdout calls, headline 0.354 identical to the
+# 20260816_002713 run, while two cold live runs measure true baseline ~0.31
+# (suspected deepseek-chat model-version drift). Root cause: the key lacked
+# the metric and model VERSIONS, so a metric or model change never
+# invalidated entries. The key now carries a schema tag, the metric
+# implementation+model identity, and a model-version component.
+HOLDOUT_CACHE_KEY_SCHEMA = "v2"
+
+# Operator pin for the eval-model VERSION. The model NAME (e.g.
+# deepseek/deepseek-chat) is already in the key, but providers like DeepSeek
+# silently serve newer weights under the same name. Set this env var when a
+# model change is detected (e.g. "deepseek-chat@2026-08-12") and every
+# previously cached score invalidates.
+MODEL_VERSION_ENV = "EVOLVE_MODEL_VERSION"
+
+# Alternative to the --fresh CLI flag: EVOLVE_FRESH=1 forces every LLM call
+# live and ignores the holdout score cache (verification runs).
+FRESH_ENV = "EVOLVE_FRESH"
+
+
+def eval_model_version() -> str:
+    """Model-version component for the holdout cache key (t_e3ae2041).
+
+    Defaults to "unknown" (= unpinned). A pinned value (via
+    EVOLVE_MODEL_VERSION) never collides with "unknown"-keyed entries, so
+    pinning after a detected drift invalidates all previously cached scores
+    for the model.
+    """
+    return os.environ.get(MODEL_VERSION_ENV, "unknown")
+
+
+def _fresh_enabled(fresh_flag: bool) -> bool:
+    """Resolve the fresh-run switch: --fresh CLI flag OR EVOLVE_FRESH=1."""
+    return fresh_flag or os.environ.get(FRESH_ENV) == "1"
+
+
+def _load_score_cache(cache_path: Path, fresh: bool) -> dict:
+    """Load the persistent holdout score cache, or skip it on a fresh run.
+
+    ``fresh`` (t_e3ae2041) forces live measurement: a verification run must
+    not replay any cached score, even one written under the current
+    versioned key. Returns {} when the file is absent, unparseable, or the
+    run is fresh.
+    """
+    if fresh:
+        return {}
+    if cache_path.exists():
+        try:
+            return json.loads(cache_path.read_text())
+        except (json.JSONDecodeError, OSError):
+            return {}
+    return {}
 
 
 def _holdout_cache_key(model: str, skill_hash: str, program: str,
                        task_input: str, sample_idx: int,
-                       program_text: str = "", metric_version: str = "") -> str:
+                       program_text: str = "", metric_version: str = "",
+                       model_version: str = "") -> str:
     """Stable cache key for one holdout score.
 
     Includes the skill-body hash so a baseline change invalidates holdout
@@ -865,12 +1108,16 @@ def _holdout_cache_key(model: str, skill_hash: str, program: str,
     happens across metric changes: the Aug 2026 holdout caches are full of
     keyword-overlap-fallback scores (verbosity-rewarding), and replaying
     them under the embedding metric would silently reproduce the exact
-    mislabeling this fix removes. Coordinates with t_e3ae2041 cache-key
-    versioning: the key carries BOTH the eval LLM model and the fitness
-    metric+model version, so changing either invalidates the cache.
+    mislabeling this fix removes.
+
+    t_e3ae2041: the key additionally carries the metric VERSION (metric
+    implementation + embedding model id) and the eval MODEL VERSION, so a
+    metric change OR a model change invalidates stale entries. The leading
+    schema tag makes future schema bumps explicit.
     """
     text_hash = hashlib.md5((program_text or "").encode("utf-8")).hexdigest()[:12]
-    raw = f"{model}|{skill_hash}|{program}|{text_hash}|{metric_version}|{task_input}|{sample_idx}"
+    raw = (f"{HOLDOUT_CACHE_KEY_SCHEMA}|{model}|{skill_hash}|{program}|"
+           f"{text_hash}|{metric_version}|{model_version}|{task_input}|{sample_idx}")
     return hashlib.md5(raw.encode("utf-8")).hexdigest()
 
 
@@ -1101,10 +1348,36 @@ def evolve(
     num_threads: int = DEFAULT_GEPA_NUM_THREADS,
     gepa_time_budget: Optional[int] = None,
     acceptance_sigma_multiple: Optional[float] = None,
+    fresh: bool = False,
 ):
-    """Main evolution function — orchestrates the full optimization loop."""
+    """Main evolution function — orchestrates the full optimization loop.
+
+    ``fresh`` (t_e3ae2041) forces live measurement for verification runs:
+    the holdout score cache is ignored (no replay of any cached score) and
+    the eval LM is built with dspy's request cache disabled (cache=False),
+    so every LLM call — dataset gen, GEPA reflections, holdout — is live.
+    Also enabled by EVOLVE_FRESH=1. The versioned holdout score cache is
+    still WRITTEN after a fresh run (it repopulates with live values under
+    the current key).
+    """
     _seed = seed if seed is not None else 42
     run_start = time.time()
+    fresh = _fresh_enabled(fresh)
+
+    # ── LLM cost accounting (t_686b72e6) ──────────────────────────────
+    # Register BEFORE any LLM call so every live completion in the process
+    # (dataset gen, GEPA rollouts/reflections, holdout) is counted. The
+    # measured token usage lands in metrics.json as cost_usd_measured;
+    # without the callback the pipeline falls back to a documented estimate.
+    usage_tracker = UsageTracker()
+    usage_captured = register_usage_tracker(usage_tracker)
+    if usage_captured:
+        console.print("  Cost accounting: capturing real LLM token usage (litellm success callback)")
+    else:
+        console.print(
+            "[yellow]  Cost accounting: litellm usage callback unavailable — "
+            "cost will be a documented estimate[/yellow]"
+        )
 
     # Budget watchdog: exits 10s before the cron gtimeout with a partial
     # checkpoint and exit 124 (timeout-compatible → cron auto-retries).
@@ -1159,6 +1432,17 @@ def evolve(
         console.print(f"[red]✗ {e}[/red]")
         sys.exit(EXIT_GENERIC)
     console.print(f"  Fitness metric: [bold]{metric_id}[/bold]")
+    # t_e3ae2041: the versioned cache-key components. metric_cache_key_version
+    # = metric implementation version + embedding model id; model_version =
+    # operator pin (EVOLVE_MODEL_VERSION) or "unknown". Both ride in every
+    # holdout cache key and are recorded in metrics.json.
+    metric_cache_key_version = metric_cache_component()
+    model_version = eval_model_version()
+    if fresh:
+        console.print(
+            "[yellow]⚠ FRESH RUN — holdout score cache ignored and dspy request "
+            "cache disabled; every LLM call will be live (t_e3ae2041)[/yellow]"
+        )
 
     if dry_run:
         console.print(f"\n[bold green]DRY RUN — setup validated successfully.[/bold green]")
@@ -1241,7 +1525,7 @@ def evolve(
     # Configure DSPy — bounded per-call timeout/retries so a single stalled
     # API call can't blow the whole 480s budget (litellm default timeout is
     # 600s; dspy default num_retries is 8).
-    lm = make_lm(eval_model)
+    lm = make_lm(eval_model, cache=not fresh)
     dspy.configure(lm=lm)
 
     # Create the baseline skill module
@@ -1531,6 +1815,12 @@ def evolve(
                 "baseline_full_size": len(skill["raw"]),
                 "evolved_full_size": len(evolved_full),
                 "elapsed_seconds": round(time.time() - run_start, 1),
+                # t_686b72e6: real LLM token usage + auditable cost (measured
+                # tokens x PRICE table; duration formula as labeled fallback).
+                **build_cost_accounting_metrics(
+                    usage_tracker, usage_captured,
+                    time.time() - run_start, 0,
+                ),
             }, indent=2),
             "failure metrics",
         )
@@ -1572,17 +1862,17 @@ def evolve(
         console.print(f"\n[bold]Evaluating on holdout set ({len(holdout_examples)} examples, {holdout_samples} samples each, {holdout_budget:.0f}s budget)[/bold]")
 
         # Persistent score cache (checkpointing for the 480s budget): keyed by
-        # (eval model, skill-body hash, program, example, sample) so warm runs
-        # skip the 144-call holdout phase entirely. The skill hash invalidates
-        # the cache when the skill text changes (mirrors ~/.dspy_cache semantics).
+        # (cache-key schema, eval model+version, metric version, skill-body
+        # hash, program, example, sample) so warm runs skip the 144-call
+        # holdout phase entirely. The skill hash invalidates the cache when
+        # the skill text changes (mirrors ~/.dspy_cache semantics); the
+        # metric and model versions invalidate it when EITHER changes
+        # (t_e3ae2041 — previously a model-version drift silently replayed
+        # stale scores, 78/78 hits on run 20260816_160803). A fresh run
+        # (--fresh / EVOLVE_FRESH=1) skips the load entirely.
         cache_path = Path("output") / skill_name / "holdout_scores.json"
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        score_cache: dict = {}
-        if cache_path.exists():
-            try:
-                score_cache = json.loads(cache_path.read_text())
-            except (json.JSONDecodeError, OSError):
-                score_cache = {}
+        score_cache: dict = _load_score_cache(cache_path, fresh)
         skill_hash = hashlib.md5(skill["body"].encode("utf-8")).hexdigest()[:12]
         # evolved_body is set in step 6 (GEPA output); the 8b baseline guard
         # may revert it later, but the holdout measures exactly what ran.
@@ -1593,7 +1883,8 @@ def evolve(
             program_text=(
                 skill["body"] if program == "baseline" else evolved_program_text
             ),
-            metric_version=metric_id,
+            metric_version=metric_cache_key_version,
+            model_version=model_version,
         )
 
         holdout_result = None
@@ -1730,6 +2021,16 @@ def evolve(
         # invalidates cached scores.
         "metric": metric_id,
         "metric_version": metric_id,
+        # t_e3ae2041: cache-key versioning observability. The holdout score
+        # cache key carries the metric version (impl + embedding model id),
+        # the eval model version, and a schema tag; these fields record what
+        # this run actually keyed on, and holdout_live_calls is the count of
+        # REAL (uncached) holdout LLM calls — 0 on the stale-replay runs,
+        # >0 on any run that measured live.
+        "cache_key_schema": HOLDOUT_CACHE_KEY_SCHEMA,
+        "cache_key_metric_version": metric_cache_key_version,
+        "cache_key_model_version": model_version,
+        "fresh_run": fresh,
         "baseline_size": len(skill["body"]),
         "evolved_size": len(evolved_body),
         # Full-artifact sizes — the quantity the size_limit gate measures
@@ -1759,10 +2060,17 @@ def evolve(
         "holdout_examples_total": holdout_result["examples_total"],
         "holdout_cache_hits": holdout_result["cache_hits"],
         "holdout_calls_made": holdout_result["calls_made"],
+        "holdout_live_calls": holdout_result["calls_made"],
         "max_budget_seconds": max_budget,
         "gepa_num_threads": num_threads,
         "gepa_time_budget_seconds": gepa_budget,
         "gepa_stopped_early": gepa_stopped_early,
+        # t_686b72e6: real LLM token usage + auditable cost (measured tokens
+        # x PRICE table; duration formula kept as labeled fallback).
+        **build_cost_accounting_metrics(
+            usage_tracker, usage_captured, elapsed,
+            holdout_result["calls_made"],
+        ),
     }
     write_text_guarded(output_dir / "metrics.json", json.dumps(metrics, indent=2), "metrics")
 
@@ -1802,7 +2110,12 @@ def evolve(
               help="Noise-aware acceptance threshold as a multiple of the per-example metric sigma. "
                    "Lower lets sub-noise genuine gains clear the deploy gate on a low-variance valset. "
                    f"(default: {ACCEPTANCE_SIGMA_MULTIPLE})")
-def main(skill, iterations, eval_source, dataset_path, optimizer_model, eval_model, hermes_repo, run_tests, dry_run, seed, max_budget, holdout_samples, num_threads, gepa_time_budget, acceptance_sigma_multiple):
+@click.option("--fresh", is_flag=True,
+              help="Force live measurement (t_e3ae2041): ignore the holdout score cache and "
+                   "disable dspy's request cache, so every LLM call is live. For verification "
+                   "runs that must not replay stale scores. Equivalent: EVOLVE_FRESH=1. "
+                   "The versioned holdout score cache is still written afterward.")
+def main(skill, iterations, eval_source, dataset_path, optimizer_model, eval_model, hermes_repo, run_tests, dry_run, seed, max_budget, holdout_samples, num_threads, gepa_time_budget, acceptance_sigma_multiple, fresh):
     """Evolve a Hermes Agent skill using DSPy + GEPA optimization."""
     evolve(
         skill_name=skill,
@@ -1820,6 +2133,7 @@ def main(skill, iterations, eval_source, dataset_path, optimizer_model, eval_mod
         num_threads=num_threads,
         gepa_time_budget=gepa_time_budget,
         acceptance_sigma_multiple=acceptance_sigma_multiple,
+        fresh=fresh,
     )
 
 

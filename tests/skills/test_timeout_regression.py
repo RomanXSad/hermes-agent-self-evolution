@@ -15,6 +15,7 @@ Covers the fixes from the web-research root-cause analysis
    (verified failure: cold-cache GEPA phase took 439s of 480s).
 """
 
+import hashlib
 import json
 import time
 from types import SimpleNamespace
@@ -23,10 +24,15 @@ from evolution.skills.evolve_skill import (
     BUDGET_EXIT_CODE,
     DEFAULT_LLM_RETRIES,
     DEFAULT_LLM_TIMEOUT_SECONDS,
+    FRESH_ENV,
+    HOLDOUT_CACHE_KEY_SCHEMA,
     HOLDOUT_HEADROOM_SECONDS,
     HOLDOUT_SKIP_THRESHOLD_SECONDS,
+    MODEL_VERSION_ENV,
     WATCHDOG_LEAD_SECONDS,
     _holdout_cache_key,
+    _load_score_cache,
+    eval_model_version,
     evaluate_holdout,
     make_lm,
     write_checkpoint,
@@ -192,3 +198,97 @@ class TestHoldoutScoreCache:
         assert k_embed == k_embed_again
         assert k_embed != k_fallback
         assert k_embed != k_none
+
+    def test_cache_key_carries_model_version(self):
+        # t_e3ae2041: the key must invalidate when the eval MODEL VERSION
+        # changes (deepseek-chat silently served new weights under the same
+        # name — the suspected cause of the Aug 2026 short-form-video drift),
+        # while staying stable for the same (model name, model version) pair.
+        def key(model_version: str = "") -> str:
+            return _holdout_cache_key(
+                "deepseek/deepseek-chat", "abc123", "baseline", "task 1", 0,
+                metric_version="1:sentence-transformers/all-MiniLM-L6-v2",
+                model_version=model_version,
+            )
+        k_unknown = key("unknown")
+        k_unknown_again = key("unknown")
+        k_pinned = key("deepseek-chat@2026-08-12")
+        k_other_model = _holdout_cache_key(
+            "deepseek/deepseek-reasoner", "abc123", "baseline", "task 1", 0,
+            metric_version="1:sentence-transformers/all-MiniLM-L6-v2",
+            model_version="unknown",
+        )
+        assert k_unknown == k_unknown_again
+        assert k_unknown != k_pinned
+        assert k_unknown != k_other_model  # model NAME change also invalidates
+
+    def test_cache_key_schema_tag(self):
+        # t_e3ae2041: the schema tag is part of the key, so a future schema
+        # bump invalidates every entry written under the old schema even if
+        # all other components are identical.
+        assert HOLDOUT_CACHE_KEY_SCHEMA == "v2"
+        k1 = _holdout_cache_key("deepseek/deepseek-chat", "abc123", "baseline", "task 1", 0)
+        # Simulate an entry written under the pre-versioning schema (no tag,
+        # no metric/model versions): the raw pre-v2 string differs, so its
+        # md5 can never equal a v2 key.
+        legacy_raw = "deepseek/deepseek-chat|abc123|baseline|%s|task 1|0" % (
+            hashlib.md5(b"").hexdigest()[:12],
+        )
+        legacy = hashlib.md5(legacy_raw.encode("utf-8")).hexdigest()
+        assert k1 != legacy
+
+    def test_model_version_env_pin(self, monkeypatch):
+        # t_e3ae2041: EVOLVE_MODEL_VERSION pins the model-version component
+        # of every holdout cache key. Default "unknown"; pinning after a
+        # detected drift invalidates all "unknown"-keyed entries.
+        monkeypatch.delenv(MODEL_VERSION_ENV, raising=False)
+        assert eval_model_version() == "unknown"
+        monkeypatch.setenv(MODEL_VERSION_ENV, "deepseek-chat@2026-08-12")
+        assert eval_model_version() == "deepseek-chat@2026-08-12"
+        k_before = _holdout_cache_key(
+            "deepseek/deepseek-chat", "abc123", "baseline", "task 1", 0,
+            metric_version="1:sentence-transformers/all-MiniLM-L6-v2",
+            model_version="unknown",
+        )
+        k_after = _holdout_cache_key(
+            "deepseek/deepseek-chat", "abc123", "baseline", "task 1", 0,
+            metric_version="1:sentence-transformers/all-MiniLM-L6-v2",
+            model_version="deepseek-chat@2026-08-12",
+        )
+        assert k_before != k_after
+
+    def test_load_score_cache_fresh_skips_file(self, tmp_path):
+        # t_e3ae2041: a fresh run must not replay ANY cached score, even one
+        # written under the current versioned key. --fresh / EVOLVE_FRESH=1
+        # routes through _load_score_cache(..., fresh=True) -> {}.
+        p = tmp_path / "holdout_scores.json"
+        p.write_text('{"some": 0.9, "cached": 0.354}')
+        assert _load_score_cache(p, fresh=False) == {"some": 0.9, "cached": 0.354}
+        assert _load_score_cache(p, fresh=True) == {}
+        # Missing file and corrupt file both degrade to {} (never crash).
+        assert _load_score_cache(tmp_path / "missing.json", fresh=False) == {}
+        bad = tmp_path / "corrupt.json"
+        bad.write_text("{not json")
+        assert _load_score_cache(bad, fresh=False) == {}
+
+    def test_fresh_env_var(self, monkeypatch):
+        # t_e3ae2041: EVOLVE_FRESH=1 is the env alternative to --fresh; the
+        # --fresh flag alone also enables it.
+        from evolution.skills.evolve_skill import _fresh_enabled
+        monkeypatch.delenv(FRESH_ENV, raising=False)
+        assert _fresh_enabled(fresh_flag=False) is False
+        assert _fresh_enabled(fresh_flag=True) is True
+        monkeypatch.setenv(FRESH_ENV, "1")
+        assert _fresh_enabled(fresh_flag=False) is True
+        assert _fresh_enabled(fresh_flag=True) is True
+        monkeypatch.setenv(FRESH_ENV, "0")
+        assert _fresh_enabled(fresh_flag=False) is False  # only "1" enables
+
+    def test_make_lm_cache_flag(self):
+        # t_e3ae2041: make_lm(cache=False) disables dspy's request cache so
+        # a fresh verification run makes live LLM calls instead of replaying
+        # ~/.dspy_cache entries.
+        lm_cached = make_lm("deepseek/deepseek-chat", cache=True)
+        lm_fresh = make_lm("deepseek/deepseek-chat", cache=False)
+        assert lm_cached.cache is True
+        assert lm_fresh.cache is False
