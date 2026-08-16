@@ -789,16 +789,21 @@ class AcceptanceMarginRecorder:
 # deepseek-chat (V3.x): https://api-docs.deepseek.com/quick_start/pricing
 # Input splits cache hits from misses; deepseek reports cached input tokens
 # via usage.prompt_tokens_details.cached_tokens.
+_DEEPSEEK_CHAT_PRICES = {
+    "input_per_1m": 0.27,             # cache miss
+    "input_cache_hit_per_1m": 0.07,   # server-side prompt cache hit
+    "output_per_1m": 1.10,
+}
 LLM_PRICES = {
-    "deepseek/deepseek-chat": {
-        "input_per_1m": 0.27,             # cache miss
-        "input_cache_hit_per_1m": 0.07,   # server-side prompt cache hit
-        "output_per_1m": 1.10,
-    },
+    "deepseek/deepseek-chat": _DEEPSEEK_CHAT_PRICES,
+    # litellm normalizes the model name in the success-callback kwargs
+    # (drops the provider prefix: "deepseek/deepseek-chat" -> "deepseek-chat"),
+    # so both spellings must resolve to the same rates.
+    "deepseek-chat": _DEEPSEEK_CHAT_PRICES,
 }
 # Unknown models fall back to deepseek-chat's rates so a price-table miss
 # degrades to a documented estimate, never a crash.
-DEFAULT_LLM_PRICE = LLM_PRICES["deepseek/deepseek-chat"]
+DEFAULT_LLM_PRICE = _DEEPSEEK_CHAT_PRICES
 # Estimate fallback (only when usage capture is unavailable): average tokens
 # per live call, ~60/40 prompt/completion split on deepseek-chat eval calls.
 AVG_TOKENS_PER_CALL_ESTIMATE = 1500
