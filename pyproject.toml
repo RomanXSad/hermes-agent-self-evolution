@@ -20,6 +20,9 @@ dependencies = [
     "pyyaml>=6.0",
     "click>=8.0",
     "rich>=13.0",
+    # t_abfbebb2: the skill_fitness_metric embedding scorer is a HARD
+    # requirement — without it the metric raises instead of falling back.
+    "sentence-transformers>=3.0",
 ]
 
 [project.optional-dependencies]

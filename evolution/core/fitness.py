@@ -4,13 +4,31 @@ Uses LLM-as-judge with rubrics to score agent outputs.
 Supports length penalties and multi-dimensional scoring.
 
 The main scoring metric (skill_fitness_metric) uses embedding similarity
-(sentence-transformers) when available, with keyword-overlap fallback.
+(sentence-transformers). The keyword-overlap fallback was REMOVED
+(t_abfbebb2): scoring silently degraded to a verbosity-rewarding proxy on
+every run since 2026-08-04 because the eval python lacked
+sentence-transformers, so GEPA optimized the fallback while the code
+"intended" embeddings — with no observability and no record of which
+metric actually ran. A missing embedding scorer now RAISES: a run must
+never silently optimize a different metric than the one recorded in
+metrics.json.
 """
 
-import dspy
+import os
+
+# torch's bundled libomp collides with a second libomp already loaded in the
+# Homebrew eval python (OMP Error #15 "already initialized" -> Abort trap 6
+# at `import torch`). KMP_DUPLICATE_LIB_OK=TRUE is the documented workaround;
+# without it the embedding scorer hard-crashes the whole evolution process
+# (t_abfbebb2). Set BEFORE any sentence_transformers/torch import, and also
+# exported in cron-evolve.sh for processes that never import this module.
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+
+import sys
 from dataclasses import dataclass
 from typing import Optional
 
+import dspy
 from rich.console import Console
 
 from evolution.core.config import EvolutionConfig
@@ -18,42 +36,23 @@ from evolution.core.config import EvolutionConfig
 
 console = Console()
 
-# ── Optional embedding-based scorer ──────────────────────────────────────
+# ── Embedding-based scorer ──────────────────────────────────────────────
+EMBEDDING_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
+
 _EMBEDDING_SCORER = None  # Lazy singleton
-_EMBEDDING_FALLBACK_WARNED = False  # Warn once per process, then stay quiet
 
 
-def _warn_embedding_fallback() -> None:
-    """Emit a one-time prominent warning when the embedding scorer is absent.
-
-    Root cause (t_58d11de6, web-research 2026-08-04): the metric's embedding
-    branch silently fell back to keyword overlap on every run because the
-    eval python has no torch/sentence-transformers — so GEPA optimized a
-    verbosity-rewarding metric while the code "intended" embeddings, with no
-    observability. A run must never silently optimize the fallback again.
-    """
-    global _EMBEDDING_FALLBACK_WARNED
-    if _EMBEDDING_FALLBACK_WARNED:
-        return
-    _EMBEDDING_FALLBACK_WARNED = True
-    console.print(
-        "[yellow]⚠ sentence-transformers unavailable — skill_fitness_metric is "
-        "using the KEYWORD-OVERLAP fallback (verbosity-rewarding), not the "
-        "intended embedding metric. Install torch + sentence-transformers "
-        "into the eval python (HERMES_PYTHON) or accept fallback scoring "
-        "(web-research root cause 2026-08-04).[/yellow]"
-    )
-
-
-def embedding_scorer_available() -> bool:
-    """True when the sentence-transformers embedding scorer can be loaded."""
-    return _get_embedding_scorer() is not None
+class FitnessMetricError(RuntimeError):
+    """Raised when the embedding scorer required by skill_fitness_metric is
+    unavailable. Deliberately fatal (t_abfbebb2): there is no fallback."""
 
 
 def _get_embedding_scorer():
     """Return the EmbeddingScorer singleton (lazy init).
 
-    Returns None if sentence-transformers is not installed.
+    Returns None only when sentence-transformers is not installed. Any other
+    failure (model download, load, encode) propagates — a broken scorer must
+    be loud, not silently absent.
     """
     global _EMBEDDING_SCORER
     if _EMBEDDING_SCORER is not None:
@@ -61,22 +60,53 @@ def _get_embedding_scorer():
     try:
         from sentence_transformers import SentenceTransformer
         import numpy as np
-        model = SentenceTransformer("all-MiniLM-L6-v2", device="cpu")
+        model = SentenceTransformer(EMBEDDING_MODEL_NAME, device="cpu")
         _EMBEDDING_SCORER = {"model": model, "np": np}
         return _EMBEDDING_SCORER
     except ImportError:
         return None
 
 
+def _require_embedding_scorer():
+    """Return the embedding scorer or raise FitnessMetricError (no fallback)."""
+    scorer = _get_embedding_scorer()
+    if scorer is None:
+        raise FitnessMetricError(
+            "skill_fitness_metric requires sentence-transformers "
+            f"(model {EMBEDDING_MODEL_NAME}) but it is not installed in "
+            f"{os.path.dirname(sys.executable)}. The keyword-overlap "
+            "fallback was REMOVED (t_abfbebb2) — it silently rewarded "
+            "verbosity on every run. Install it: "
+            "`python -m pip install sentence-transformers` "
+            "(into HERMES_PYTHON)."
+        )
+    return scorer
+
+
+def embedding_scorer_available() -> bool:
+    """True when the sentence-transformers embedding scorer can be loaded."""
+    return _get_embedding_scorer() is not None
+
+
+def current_metric_id() -> str:
+    """Identity of the metric actually in effect, for metrics.json and cache keys.
+
+    Since the keyword-overlap fallback is fatal (t_abfbebb2), the embedding
+    metric is the only possible outcome; a missing scorer raises instead of
+    reporting a metric that did not run.
+    """
+    _require_embedding_scorer()
+    return EMBEDDING_MODEL_NAME
+
+
 def _embedding_similarity(expected: str, actual: str) -> float:
     """Compute cosine similarity between expected and actual embeddings.
 
-    Returns 0.0-1.0 float.  Returns 0.0 if sentence-transformers is
-    unavailable or either string is empty.
+    Returns 0.0-1.0 float; 0.0 for empty strings (no basis for similarity —
+    the metric's length-aware base still applies). Raises
+    FitnessMetricError when the scorer is unavailable (no fallback).
     """
-    scorer = _get_embedding_scorer()
-    if scorer is None:
-        return 0.0  # Caller must fall back
+    scorer = _require_embedding_scorer()
     if not expected.strip() or not actual.strip():
         return 0.0
     model = scorer["model"]
@@ -84,18 +114,6 @@ def _embedding_similarity(expected: str, actual: str) -> float:
     emb = model.encode([expected, actual], normalize_embeddings=True)
     cos_sim = float(np.dot(emb[0], emb[1]))
     return max(0.0, min(1.0, cos_sim))
-
-
-def _keyword_overlap(expected: str, actual: str) -> float:
-    """Simple keyword overlap score — fast proxy when embeddings unavailable."""
-    expected_lower = expected.lower()
-    actual_lower = actual.lower()
-    expected_words = set(expected_lower.split())
-    actual_words = set(actual_lower.split())
-    if not expected_words:
-        return 0.5
-    overlap = len(expected_words & actual_words) / len(expected_words)
-    return 0.3 + (0.7 * overlap)
 
 
 @dataclass
@@ -229,35 +247,36 @@ def skill_fitness_metric(example: dspy.Example, prediction: dspy.Prediction, tra
     This is what gets passed to dspy.GEPA(metric=...).
     Returns a float 0-1 score.
 
-    Uses embedding similarity (sentence-transformers) when available,
-    falling back to keyword overlap for speed. Both branches subtract a
-    verbosity cost (see _verbosity_penalty) so longer-than-expected outputs
-    are never rewarded (web-research root cause 2026-08-04).
+    Scores embedding similarity (sentence-transformers) against the expected
+    behavior, minus a verbosity cost (see _verbosity_penalty) so
+    longer-than-expected outputs are never rewarded. Raises
+    FitnessMetricError if the embedding scorer is unavailable — the metric
+    must never silently degrade to a different (verbosity-rewarding)
+    definition (t_abfbebb2).
     """
     # The prediction should have an 'output' field with the agent's response
     agent_output = getattr(prediction, "output", "") or ""
     expected = getattr(example, "expected_behavior", "") or ""
-    task = getattr(example, "task_input", "") or ""
 
     if not agent_output.strip():
         return 0.0
 
+    # Fatal when embeddings are unavailable — no keyword-overlap fallback.
+    _require_embedding_scorer()
+
     verbosity_penalty = _verbosity_penalty(agent_output, expected)
 
-    # Try embedding similarity first — captures semantic quality
+    # Embedding similarity is the ONLY scoring branch. A similarity of
+    # exactly 0.0 (orthogonal embeddings or empty strings) is a legitimate
+    # embedding-branch result, NOT a signal to switch metric — the old
+    # `if emb_score > 0.0` gate silently routed zero-similarity examples
+    # into the fallback too.
     emb_score = _embedding_similarity(expected, agent_output)
-    if emb_score > 0.0:
-        # Blend: 70% embedding similarity + 30% length-aware base
-        # The base component rewards non-empty, non-trivial output
-        length_ratio = min(1.0, len(agent_output.strip()) / max(1, len(expected.strip()) * 2))
-        base = 0.7 * emb_score + 0.3 * (0.3 + 0.7 * length_ratio)
-        return max(0.0, min(1.0, base - verbosity_penalty))
-
-    # Fallback: quick keyword overlap (for speed during optimization)
-    if _get_embedding_scorer() is None:
-        _warn_embedding_fallback()
-    overlap = _keyword_overlap(expected, agent_output)
-    return max(0.0, min(1.0, overlap - verbosity_penalty))
+    # Blend: 70% embedding similarity + 30% length-aware base
+    # The base component rewards non-empty, non-trivial output
+    length_ratio = min(1.0, len(agent_output.strip()) / max(1, len(expected.strip()) * 2))
+    base = 0.7 * emb_score + 0.3 * (0.3 + 0.7 * length_ratio)
+    return max(0.0, min(1.0, base - verbosity_penalty))
 
 
 def _parse_score(value) -> float:

@@ -174,3 +174,21 @@ class TestHoldoutScoreCache:
         k5 = _holdout_cache_key("deepseek/deepseek-chat", "diffhash", "baseline", "task 1", 0)
         assert k1 == k2
         assert len({k1, k3, k4, k5}) == 4
+
+    def test_cache_key_carries_metric_version(self):
+        # t_abfbebb2: scores computed by one fitness metric must never be
+        # replayed under another (the Aug 2026 caches hold keyword-overlap
+        # fallback scores). The key must differ when the metric identity
+        # differs, and stay stable for the same identity.
+        def key(metric_version: str = "") -> str:
+            return _holdout_cache_key(
+                "deepseek/deepseek-chat", "abc123", "baseline", "task 1", 0,
+                metric_version=metric_version,
+            )
+        k_embed = key("sentence-transformers/all-MiniLM-L6-v2")
+        k_embed_again = key("sentence-transformers/all-MiniLM-L6-v2")
+        k_fallback = key("keyword-overlap-fallback")
+        k_none = key()
+        assert k_embed == k_embed_again
+        assert k_embed != k_fallback
+        assert k_embed != k_none

@@ -37,12 +37,19 @@ from evolution.core.config import EvolutionConfig, get_hermes_agent_path
 from evolution.core.dataset_builder import SyntheticDatasetBuilder, EvalDataset, GoldenDatasetLoader
 from evolution.core.errors import (
     EXIT_EMFILE,
+    EXIT_GENERIC,
     EMFILE_HINT,
     classify_error,
     is_emfile,
 )
 from evolution.core.external_importers import build_dataset_from_external
-from evolution.core.fitness import skill_fitness_metric, LLMJudge, FitnessScore
+from evolution.core.fitness import (
+    FitnessMetricError,
+    current_metric_id,
+    skill_fitness_metric,
+    LLMJudge,
+    FitnessScore,
+)
 from evolution.core.constraints import ConstraintValidator
 from evolution.skills.skill_module import (
     SkillModule,
@@ -841,21 +848,29 @@ def make_lm(model: str) -> dspy.LM:
 
 def _holdout_cache_key(model: str, skill_hash: str, program: str,
                        task_input: str, sample_idx: int,
-                       program_text: str = "") -> str:
+                       program_text: str = "", metric_version: str = "") -> str:
     """Stable cache key for one holdout score.
 
     Includes the skill-body hash so a baseline change invalidates holdout
     scores (same semantics as the ~/.dspy_cache key), the model name so
-    switching eval models never reuses stale scores, and the PROGRAM TEXT
+    switching eval models never reuses stale scores, the PROGRAM TEXT
     hash so different evolved variants (or a revert to baseline) never
-    reuse scores computed for an earlier candidate. Without the program
-    text, the "evolved" label collided across candidates: gmail-monitor
-    run 20260801_071004 reported +0.065 improvement purely from a stale
-    cache entry of an earlier candidate while the saved evolved file was
-    byte-identical to baseline (has_diff=0).
+    reuse scores computed for an earlier candidate, and the FITNESS METRIC
+    identity (t_abfbebb2) so scores computed by one metric definition are
+    never replayed under another. Without the program text, the "evolved"
+    label collided across candidates: gmail-monitor run 20260801_071004
+    reported +0.065 improvement purely from a stale cache entry of an
+    earlier candidate while the saved evolved file was byte-identical to
+    baseline (has_diff=0). Without metric_version, the same collision
+    happens across metric changes: the Aug 2026 holdout caches are full of
+    keyword-overlap-fallback scores (verbosity-rewarding), and replaying
+    them under the embedding metric would silently reproduce the exact
+    mislabeling this fix removes. Coordinates with t_e3ae2041 cache-key
+    versioning: the key carries BOTH the eval LLM model and the fitness
+    metric+model version, so changing either invalidates the cache.
     """
     text_hash = hashlib.md5((program_text or "").encode("utf-8")).hexdigest()[:12]
-    raw = f"{model}|{skill_hash}|{program}|{text_hash}|{task_input}|{sample_idx}"
+    raw = f"{model}|{skill_hash}|{program}|{text_hash}|{metric_version}|{task_input}|{sample_idx}"
     return hashlib.md5(raw.encode("utf-8")).hexdigest()
 
 
@@ -1128,6 +1143,22 @@ def evolve(
     console.print(f"  Name: {skill['name']}")
     console.print(f"  Size: {len(skill['raw']):,} chars")
     console.print(f"  Description: {skill['description'][:80]}...")
+
+    # ── Metric precondition (t_abfbebb2) ─────────────────────────────────
+    # The semantic metric must run REAL embeddings. Before 2026-08-16 a
+    # missing sentence-transformers silently degraded skill_fitness_metric
+    # to the keyword-overlap fallback (verbosity-rewarding), so EVERY score
+    # in EVERY run was produced by a different metric than the one recorded
+    # — and the holdout cache stored those fallback scores. Fail fast with
+    # an install hint before spending any budget; also load the scorer now
+    # (downloads the model once) so the first GEPA rollout doesn't stall on
+    # it. ``metric_id`` feeds the holdout cache key and metrics.json.
+    try:
+        metric_id = current_metric_id()
+    except FitnessMetricError as e:
+        console.print(f"[red]✗ {e}[/red]")
+        sys.exit(EXIT_GENERIC)
+    console.print(f"  Fitness metric: [bold]{metric_id}[/bold]")
 
     if dry_run:
         console.print(f"\n[bold green]DRY RUN — setup validated successfully.[/bold green]")
@@ -1562,6 +1593,7 @@ def evolve(
             program_text=(
                 skill["body"] if program == "baseline" else evolved_program_text
             ),
+            metric_version=metric_id,
         )
 
         holdout_result = None
@@ -1690,6 +1722,14 @@ def evolve(
         "baseline_score": avg_baseline,
         "evolved_score": avg_evolved,
         "improvement": improvement,
+        # t_abfbebb2: which fitness metric actually scored this run. The
+        # keyword-overlap fallback is fatal now, so this is always the
+        # embedding model id — recorded explicitly so a run can never again
+        # claim one metric while having scored with another. Also carried in
+        # the holdout cache key (metric_version) so a metric change
+        # invalidates cached scores.
+        "metric": metric_id,
+        "metric_version": metric_id,
         "baseline_size": len(skill["body"]),
         "evolved_size": len(evolved_body),
         # Full-artifact sizes — the quantity the size_limit gate measures

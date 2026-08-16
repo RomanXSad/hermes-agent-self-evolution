@@ -1,11 +1,17 @@
-"""Tests for skill_fitness_metric's verbosity cost and fallback observability.
+"""Tests for skill_fitness_metric: verbosity cost and FATAL missing-embedding behavior.
 
 Root cause (t_58d11de6, web-research 2026-08-04): both scoring branches
 rewarded verbosity — keyword overlap rises as a longer output recites more
 expected keywords, and the embedding branch added a length bonus up to 2x
 expected — so GEPA grew the skill body (+56.5%) to make outputs longer and
-score higher. P2 adds a length-based cost (see _verbosity_penalty); P3 makes
-the silent keyword-overlap fallback observable (one-time warning).
+score higher. P2 adds a length-based cost (see _verbosity_penalty).
+
+P3 (t_abfbebb2) makes the fallback FATAL: when sentence-transformers is
+missing, skill_fitness_metric previously degraded silently to keyword
+overlap (verbosity-rewarding) on EVERY run, so GEPA optimized a different
+metric than the one recorded in metrics.json. The fallback is removed —
+the metric raises FitnessMetricError instead, and current_metric_id()
+reports which embedding model actually scored.
 """
 
 import dspy
@@ -13,17 +19,12 @@ import pytest
 
 from evolution.core import fitness
 from evolution.core.fitness import (
+    FitnessMetricError,
     _verbosity_penalty,
+    current_metric_id,
     embedding_scorer_available,
     skill_fitness_metric,
 )
-
-
-@pytest.fixture(autouse=True)
-def _reset_fallback_warning():
-    fitness._EMBEDDING_FALLBACK_WARNED = False
-    yield
-    fitness._EMBEDDING_FALLBACK_WARNED = False
 
 
 def _example(expected: str, task: str = "research X"):
@@ -59,26 +60,36 @@ class TestVerbosityPenalty:
         assert _verbosity_penalty("content", "") == 0.0  # no expected length
 
 
-class TestKeywordBranchVerbosityCost:
-    def test_verbose_output_scores_lower_than_concise(self, monkeypatch):
-        # Force the keyword-overlap fallback branch.
+class TestFatalFallback:
+    """t_abfbebb2: no silent keyword-overlap fallback — a missing embedding
+    scorer RAISES instead of returning verbosity-rewarding proxy scores."""
+
+    def test_raises_when_embeddings_unavailable(self, monkeypatch):
         monkeypatch.setattr(fitness, "_get_embedding_scorer", lambda: None)
+        with pytest.raises(FitnessMetricError, match="sentence-transformers"):
+            skill_fitness_metric(_example("expected"), _prediction("output"))
 
-        expected = ("produce a structured report with sources, dates, "
-                    "numbers, and citations")
-        # Concise: exactly the expected keywords, at expected length.
-        concise = skill_fitness_metric(_example(expected), _prediction(expected))
-        # Verbose: same keywords recited at 3x length (padding words).
+    def test_raises_for_verbose_output_too(self, monkeypatch):
+        # Even a long, keyword-rich output must NOT score via keyword overlap
+        # when embeddings are missing — that is exactly the silent
+        # verbosity-rewarding path this ticket removes.
+        monkeypatch.setattr(fitness, "_get_embedding_scorer", lambda: None)
+        expected = "produce a structured report with sources, dates, numbers, and citations"
         verbose_out = (expected + " and also " + "extra detail " * 10).strip()
-        verbose = skill_fitness_metric(_example(expected), _prediction(verbose_out))
+        with pytest.raises(FitnessMetricError):
+            skill_fitness_metric(_example(expected), _prediction(verbose_out))
 
-        assert concise > verbose
-        # The verbose output still recites every expected keyword (overlap
-        # 1.0 -> raw 1.0), so the gap must come from the verbosity cost.
-        assert concise == pytest.approx(1.0)
-        assert verbose == pytest.approx(1.0 - _verbosity_penalty(verbose_out, expected))
+    def test_fallback_code_removed(self):
+        # Structural guard: the keyword-overlap branch and its one-time
+        # warning are gone entirely, so no future edit can resurrect them.
+        assert not hasattr(fitness, "_keyword_overlap")
+        assert not hasattr(fitness, "_warn_embedding_fallback")
+        assert not hasattr(fitness, "_EMBEDDING_FALLBACK_WARNED")
 
-    def test_empty_output_scores_zero(self, monkeypatch):
+    def test_empty_output_scores_zero_before_scorer_check(self, monkeypatch):
+        # Empty output short-circuits to 0.0 without requiring embeddings
+        # (kept from the original metric; degenerate predictions are not a
+        # metric-identity question).
         monkeypatch.setattr(fitness, "_get_embedding_scorer", lambda: None)
         assert skill_fitness_metric(_example("expect"), _prediction("")) == 0.0
 
@@ -87,6 +98,7 @@ class TestEmbeddingBranchVerbosityCost:
     def test_verbosity_penalty_applied_to_embedding_branch(self, monkeypatch):
         # Fake a perfect embedding similarity so only the length components
         # move: a 2x-length output must score below an expected-length one.
+        monkeypatch.setattr(fitness, "_get_embedding_scorer", lambda: object())
         monkeypatch.setattr(fitness, "_embedding_similarity", lambda e, a: 0.9)
 
         expected = "expected behavior text of moderate length"
@@ -97,28 +109,31 @@ class TestEmbeddingBranchVerbosityCost:
         assert base > verbose
         assert 0.0 <= verbose <= base
 
+    def test_zero_similarity_is_embedding_branch_not_fallback(self, monkeypatch):
+        # t_abfbebb2: the old `if emb_score > 0.0` gate silently routed
+        # zero-similarity (orthogonal) embeddings into the keyword fallback.
+        # With the fallback removed, similarity 0.0 must still score via the
+        # embedding formula (length-aware base only) and never raise.
+        monkeypatch.setattr(fitness, "_get_embedding_scorer", lambda: object())
+        monkeypatch.setattr(fitness, "_embedding_similarity", lambda e, a: 0.0)
 
-class TestEmbeddingFallbackObservability:
-    def test_warns_once_when_scorer_unavailable(self, monkeypatch, capsys):
+        score = skill_fitness_metric(_example("expected behavior text"), _prediction("unrelated words here"))
+        assert 0.0 <= score < 1.0  # base component only: 0.3 * 0.3 + ... < 1
+
+
+class TestMetricIdentity:
+    def test_current_metric_id_raises_when_scorer_unavailable(self, monkeypatch):
         monkeypatch.setattr(fitness, "_get_embedding_scorer", lambda: None)
-        assert fitness._EMBEDDING_FALLBACK_WARNED is False
+        with pytest.raises(FitnessMetricError, match="sentence-transformers"):
+            current_metric_id()
 
-        skill_fitness_metric(_example("expected"), _prediction("output"))
-        assert fitness._EMBEDDING_FALLBACK_WARNED is True
-        out = capsys.readouterr().out
-        assert "KEYWORD-OVERLAP fallback" in out
+    def test_current_metric_id_returns_embedding_model_when_available(self, monkeypatch):
+        monkeypatch.setattr(fitness, "_get_embedding_scorer", lambda: object())
+        assert current_metric_id() == fitness.EMBEDDING_MODEL_NAME
 
-        # Second call stays quiet (one-time warning per process).
-        skill_fitness_metric(_example("expected"), _prediction("output again"))
-        out2 = capsys.readouterr().out
-        assert "KEYWORD-OVERLAP fallback" not in out2
-
-    def test_no_warning_when_scorer_available(self, monkeypatch, capsys):
-        # Scorer present and usable: embedding branch taken, no fallback
-        # warning. The fake scorer is never actually invoked — the metric's
-        # embedding branch is entered via a positive _embedding_similarity.
+    def test_metric_runs_without_raise_when_scorer_available(self, monkeypatch):
         monkeypatch.setattr(fitness, "_get_embedding_scorer", lambda: object())
         monkeypatch.setattr(fitness, "_embedding_similarity", lambda e, a: 0.5)
         assert embedding_scorer_available() is True
-        skill_fitness_metric(_example("expected"), _prediction("output"))
-        assert "KEYWORD-OVERLAP fallback" not in capsys.readouterr().out
+        score = skill_fitness_metric(_example("expected"), _prediction("output"))
+        assert 0.0 <= score <= 1.0
