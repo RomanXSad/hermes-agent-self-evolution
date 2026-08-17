@@ -106,8 +106,8 @@ class TestFrontmatterBodyAlignment:
     def test_title_and_trigger_match_body(self, skill):
         """Title/trigger promise ticket creation; body must deliver that."""
         assert "Create Tickets, Read Board, Handoff" in skill["frontmatter"]
-        assert "## 1. Create a Ticket from Chat" in skill["body"]
-        assert "## 2. Read Board State" in skill["body"]
+        assert "## 1. Ticket Creation with Contract" in skill["body"]
+        assert "## 2. Origin Field Rules" in skill["body"]
 
     def test_bias_gate_consistent(self, skill):
         """Frontmatter failure_taxonomy says 5+ calls -> ticket; body §4 must
@@ -131,19 +131,20 @@ class TestFrontmatterBodyAlignment:
 class TestGuardrails:
     def test_contract_verification_section_present(self, skill):
         """§1a Verify Contract After delegate_task must survive (review rec #2)."""
-        assert "## 1a. Verify Contract After delegate_task" in skill["body"]
+        assert "## 4. Contract Verification After delegate_task" in skill["body"]
         assert "verify_result" in skill["body"]
         assert "delegate_with_contract" in skill["body"]
 
     def test_cron_delivery_target_guardrail(self, skill):
-        """§7 security check for cron delivery targets (review rec #4)."""
-        assert "Security Check: Cron Delivery Target" in skill["body"]
+        """§11 security check for cron delivery targets (review rec #4)."""
+        assert "**Security:**" in skill["body"]
         assert "deliver:" in skill["body"]
+        assert "confirm the user's delivery channel explicitly" in skill["body"]
 
     def test_credential_safety_guardrail(self, skill):
         """§10 Git & Credential Safety must survive (review rec #4)."""
-        assert "## 10. Git & Credential Safety" in skill["body"]
-        assert "tirith" in skill["body"]
+        assert "## 12. Git & Credential Safety" in skill["body"]
+        assert "ghp_TOKEN" in skill["body"]
         assert "credential helper" in skill["body"]
         assert "git-credentials" in skill["body"]
 
