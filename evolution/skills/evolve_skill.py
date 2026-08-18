@@ -1086,6 +1086,24 @@ MODEL_VERSION_ENV = "EVOLVE_MODEL_VERSION"
 # live and ignores the holdout score cache (verification runs).
 FRESH_ENV = "EVOLVE_FRESH"
 
+# ── GEPA-phase request-cache guard (t_d56b1bdf) ─────────────────────────
+# The Aug 2026 pipeline-verification no-op chain (08-09 @0.662, 08-14
+# @0.434, 08-18 @0.440) shared one signature: fresh_run=false, live_calls=0,
+# GEPA rollouts at ~20-50/s (cache speed). Root cause: GEPA's trajectory is
+# deterministic given a fixed baseline — the reflective dataset, the
+# proposals, and the candidate evals are byte-identical every run — so the
+# persistent dspy request cache (~/.dspy_cache) replays the SAME candidate
+# evals from EARLIER runs. The dspy cache key DOES include the full request
+# (system prompt incl. the skill instructions — verified empirically); the
+# blindness is cross-run replay of identical deterministic requests, not a
+# missing key component. Fix: the GEPA phase (rollouts + reflections) ALWAYS
+# runs with dspy's request cache disabled, so candidate evals are live by
+# construction and can never be served from a prior run's cache. The holdout
+# phase keeps its request cache (its versioned, program-text-aware score
+# cache is the primary warm-run layer). --fresh / EVOLVE_FRESH=1 additionally
+# ignores the holdout score cache (unchanged semantics).
+GEPA_CACHE_DISABLED = True  # recorded in metrics.json as gepa_cache_disabled
+
 
 def eval_model_version() -> str:
     """Model-version component for the holdout cache key (t_e3ae2041).
@@ -1171,6 +1189,7 @@ def evaluate_holdout(
     lm: Optional[dspy.LM] = None,
     samples: int = 3,
     metric=skill_fitness_metric,
+    pair_metric=None,
     max_budget_seconds: Optional[float] = None,
     score_cache: Optional[dict] = None,
     cache_key=None,
@@ -1197,6 +1216,15 @@ def evaluate_holdout(
     Returns dict with baseline_scores / evolved_scores (median-aggregated per
     example, complete examples only), examples_evaluated / examples_total,
     budget_exceeded, cache_hits, calls_made.
+
+    ``pair_metric`` (H4, t_5d182d20): when set, each sample runs BOTH
+    programs on the example and scores them with an LLM-judge PAIR metric
+    (e.g. judge_pair_metric) instead of scoring each program independently.
+    The baseline is recorded as 0.0 and the pair verdict (+1/0/-1) as the
+    evolved score, so the median aggregation and the paired deltas in
+    noise_aware_acceptance work unchanged. The judge's presentation order
+    is randomized per example (candidate first on even indices) to cancel
+    position bias. Pair scoring never touches the holdout score cache.
     """
     score_cache = score_cache if score_cache is not None else {}
     results = {"baseline": [], "evolved": []}
@@ -1220,19 +1248,42 @@ def evaluate_holdout(
     sample_scores: dict = {}  # (ex_idx, program) -> {sample_i: score}
     tasks = []                # (ex_idx, program, sample_i, cache_key)
     modules = {"baseline": baseline_module, "evolved": optimized_module}
-    for ex_idx, ex in enumerate(holdout_examples):
-        for program in ("baseline", "evolved"):
+    if pair_metric is not None:
+        # Pair-verdict path (H4, t_5d182d20): one task per (example, sample)
+        # runs BOTH programs and the judge pair metric. The baseline is
+        # recorded as 0.0 and the verdict as the evolved score, so the
+        # existing median aggregation and noise_aware_acceptance deltas
+        # (verdict - 0) work unchanged. Order randomization: the candidate
+        # is presented FIRST on even example indices, baseline first on odd,
+        # to cancel judge position bias (H3 measured -0.0133 order drift).
+        for ex_idx in range(len(holdout_examples)):
             for sample_i in range(samples):
-                key = cache_key(ex, program, sample_i) if cache_key else None
-                if key is not None and key in score_cache:
-                    sample_scores.setdefault((ex_idx, program), {})[sample_i] = score_cache[key]
-                    cache_hits += 1
-                else:
-                    tasks.append((ex_idx, program, sample_i, key))
+                tasks.append((ex_idx, "pair", sample_i, None))
+    else:
+        for ex_idx, ex in enumerate(holdout_examples):
+            for program in ("baseline", "evolved"):
+                for sample_i in range(samples):
+                    key = cache_key(ex, program, sample_i) if cache_key else None
+                    if key is not None and key in score_cache:
+                        sample_scores.setdefault((ex_idx, program), {})[sample_i] = score_cache[key]
+                        cache_hits += 1
+                    else:
+                        tasks.append((ex_idx, program, sample_i, key))
 
     def _call(task):
         ex_idx, program, sample_i, _key = task
         ex = holdout_examples[ex_idx]
+        if pair_metric is not None:
+            # Pair path: run BOTH programs, then the judge pair metric.
+            if lm is not None:
+                with dspy.context(lm=lm):
+                    base_pred = modules["baseline"](task_input=ex.task_input)
+                    cand_pred = modules["evolved"](task_input=ex.task_input)
+            else:
+                base_pred = modules["baseline"](task_input=ex.task_input)
+                cand_pred = modules["evolved"](task_input=ex.task_input)
+            return pair_metric(ex, base_pred, cand_pred, lm=lm,
+                               candidate_first=(ex_idx % 2 == 0))
         module = modules[program]
         # dspy.context is set INSIDE the worker so it applies in the worker
         # thread (contextvars do not propagate into ThreadPoolExecutor).
@@ -1245,6 +1296,10 @@ def evaluate_holdout(
 
     def _record(task, score) -> None:
         ex_idx, program, sample_i, key = task
+        if program == "pair":
+            sample_scores.setdefault((ex_idx, "baseline"), {})[sample_i] = 0.0
+            sample_scores.setdefault((ex_idx, "evolved"), {})[sample_i] = score
+            return
         sample_scores.setdefault((ex_idx, program), {})[sample_i] = score
         if key is not None:
             score_cache[key] = score
@@ -1396,11 +1451,15 @@ def evolve(
 
     ``fresh`` (t_e3ae2041) forces live measurement for verification runs:
     the holdout score cache is ignored (no replay of any cached score) and
-    the eval LM is built with dspy's request cache disabled (cache=False),
-    so every LLM call — dataset gen, GEPA reflections, holdout — is live.
+    every LLM call — dataset gen, GEPA reflections, holdout — is live.
     Also enabled by EVOLVE_FRESH=1. The versioned holdout score cache is
     still WRITTEN after a fresh run (it repopulates with live values under
     the current key).
+
+    Independent of ``fresh`` (t_d56b1bdf): the GEPA phase (rollouts +
+    reflections) ALWAYS runs with dspy's request cache disabled, so
+    candidate evals are live by construction. ``fresh`` only additionally
+    disables the holdout-phase request cache and the versioned score cache.
     """
     _seed = seed if seed is not None else 42
     run_start = time.time()
@@ -1485,6 +1544,11 @@ def evolve(
             "[yellow]⚠ FRESH RUN — holdout score cache ignored and dspy request "
             "cache disabled; every LLM call will be live (t_e3ae2041)[/yellow]"
         )
+    if GEPA_CACHE_DISABLED:
+        console.print(
+            "  GEPA-phase request cache disabled (t_d56b1bdf): candidate "
+            "rollouts + reflections will be live — no cross-run replay"
+        )
 
     if dry_run:
         console.print(f"\n[bold green]DRY RUN — setup validated successfully.[/bold green]")
@@ -1567,8 +1631,17 @@ def evolve(
     # Configure DSPy — bounded per-call timeout/retries so a single stalled
     # API call can't blow the whole 480s budget (litellm default timeout is
     # 600s; dspy default num_retries is 8).
-    lm = make_lm(eval_model, cache=not fresh)
-    dspy.configure(lm=lm)
+    #
+    # t_d56b1bdf: TWO eval LMs. gepa_lm runs the GEPA phase (rollouts +
+    # reflections) with dspy's request cache DISABLED, always — candidate
+    # evals must never be served from the persistent ~/.dspy_cache (the
+    # Aug 2026 no-op chain replayed identical deterministic requests from
+    # earlier runs). holdout_lm keeps cache=not fresh for the holdout phase
+    # so warm runs still replay the versioned score cache (the primary
+    # layer) and get within-run request dedup.
+    gepa_lm = make_lm(eval_model, cache=False)
+    holdout_lm = make_lm(eval_model, cache=not fresh)
+    dspy.configure(lm=gepa_lm)
 
     # Create the baseline skill module
     baseline_module = SkillModule(skill["body"])
@@ -1682,7 +1755,7 @@ def evolve(
         )
         optimizer = dspy.GEPA(
             metric=gepa_metric,
-            reflection_lm=lm,
+            reflection_lm=gepa_lm,
             max_full_evals=iterations,
             num_threads=num_threads,
             reflection_minibatch_size=minibatch_size,
@@ -1779,7 +1852,7 @@ def evolve(
                 optimized_module,
                 valset,
                 skill_fitness_metric,
-                lm=lm,
+                lm=gepa_lm,
             )
             console.print(
                 f"  Valset improvement vs baseline: {improvement_est:+.3f} "
@@ -1936,7 +2009,7 @@ def evolve(
                 holdout_examples,
                 baseline_module,
                 optimized_module,
-                lm=lm,
+                lm=holdout_lm,
                 samples=holdout_samples,
                 metric=skill_fitness_metric,
                 max_budget_seconds=holdout_budget,
@@ -2074,6 +2147,13 @@ def evolve(
         "cache_key_metric_version": metric_cache_key_version,
         "cache_key_model_version": model_version,
         "fresh_run": fresh,
+        # t_d56b1bdf: the GEPA phase (rollouts + reflections) runs with dspy's
+        # request cache disabled, so candidate evals are live by construction
+        # — a no-op run with live_calls>0 is a MEASURED verdict (baseline
+        # still best), not a blind cross-run cache replay. This field
+        # explicitly explains the no-op signature at a glance.
+        "gepa_cache_disabled": GEPA_CACHE_DISABLED,
+        "eval_cache_replay_guard": "gepa_live",
         "baseline_size": len(skill["body"]),
         "evolved_size": len(evolved_body),
         # Full-artifact sizes — the quantity the size_limit gate measures

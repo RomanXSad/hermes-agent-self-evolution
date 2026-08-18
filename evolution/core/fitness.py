@@ -25,6 +25,7 @@ import os
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 import sys
+import re
 from dataclasses import dataclass
 from typing import Optional
 
@@ -309,3 +310,110 @@ def _parse_score(value) -> float:
         return min(1.0, max(0.0, float(str(value).strip())))
     except (ValueError, TypeError):
         return 0.5  # Default to neutral on parse failure
+
+
+# ── LLM-judge PAIR metric (H4, t_5d182d20) ──────────────────────────────
+# H3 verdict (t_45ccd1cf): the embedding similarity metric
+# (all-MiniLM-L6-v2) lacks resolution for task-orchestrator edits —
+# identical programs drift -0.0133 within a run and +0.017..+0.029 across
+# runs, so the paired 2-sigma gate cannot separate a known-good edit from
+# noise. The H4 replacement is a coarse LLM-judge PAIR verdict per holdout
+# example: does the candidate output beat the baseline output on the SAME
+# task? Aggregated per-example verdicts (+1/0/-1) become the deltas fed to
+# the existing noise_aware_acceptance gate. Judge calls are single-pass
+# completions; presentation order is randomized per example (candidate
+# first on even indices) to cancel position bias (H3 measured -0.0133
+# order drift). This metric deliberately does NOT need sentence-transformers.
+JUDGE_METRIC_IMPL_VERSION = "1"
+JUDGE_MODEL_NAME = "deepseek/deepseek-chat"
+JUDGE_MAX_OUTPUT_CHARS = 2500
+
+
+def judge_metric_id() -> str:
+    """Identity of the judge pair metric for reports / cache keys."""
+    return f"judge-pair-v{JUDGE_METRIC_IMPL_VERSION}:{JUDGE_MODEL_NAME}"
+
+
+def _judge_truncate(text: str, max_chars: int) -> str:
+    text = text or ""
+    if len(text) <= max_chars:
+        return text
+    return text[:max_chars] + f"\n…[truncated {len(text) - max_chars} chars]"
+
+
+def _build_judge_prompt(example, baseline_output: str, candidate_output: str,
+                        candidate_first: bool) -> str:
+    """One-pass pair-judgment prompt.
+
+    ``candidate_first=True`` presents the candidate as OUTPUT A and the
+    baseline as OUTPUT B; False swaps them. The verdict is always encoded
+    candidate-relative, so presentation order cancels at the aggregate.
+    """
+    task_input = _judge_truncate(getattr(example, "task_input", "") or "", 1500)
+    expected = _judge_truncate(getattr(example, "expected_behavior", "") or "", 1500)
+    base = _judge_truncate(baseline_output, JUDGE_MAX_OUTPUT_CHARS)
+    cand = _judge_truncate(candidate_output, JUDGE_MAX_OUTPUT_CHARS)
+    a, b = (cand, base) if candidate_first else (base, cand)
+    return (
+        "You are an impartial judge comparing two responses to the same task.\n\n"
+        f"TASK:\n{task_input}\n\n"
+        f"EXPECTED BEHAVIOR (rubric):\n{expected}\n\n"
+        f"OUTPUT A:\n{a}\n\n"
+        f"OUTPUT B:\n{b}\n\n"
+        "Which output better fulfills the task and expected behavior?\n"
+        "Reply with exactly one token: A, B, or TIE."
+    )
+
+
+def _parse_pair_verdict(text, candidate_first: bool) -> float:
+    """Map a judge response to a candidate-relative verdict.
+
+    +1.0 candidate wins, -1.0 candidate loses, 0.0 tie/unparseable.
+    ``candidate_first`` tells us whether the candidate was presented as A.
+    A lowercase article 'a' must NOT count as a vote for Output A, so only
+    a standalone UPPERCASE letter is accepted.
+    """
+    t = (text or "").strip()
+    if not t:
+        return 0.0
+    upper = t.upper()
+    if "TIE" in upper:
+        return 0.0
+    m = re.search(r"\b[A-B]\b", t)
+    if not m:
+        return 0.0
+    letter = m.group(0)
+    candidate_won = (letter == "A") == candidate_first
+    return 1.0 if candidate_won else -1.0
+
+
+def judge_pair_metric(example, baseline_prediction, candidate_prediction, *,
+                      lm=None, candidate_first: bool = False) -> float:
+    """LLM-judge PAIR verdict for one holdout example (H4, t_5d182d20).
+
+    The pair analogue of skill_fitness_metric for the metric slot: where
+    skill_fitness_metric scores ONE output against the rubric, this scores
+    the CANDIDATE output against the BASELINE output on the same example
+    and returns a coarse ordinal verdict (+1 candidate better / 0 tie /
+    -1 candidate worse). Aggregated per-example verdicts feed the same
+    noise_aware_acceptance gate (deltas = verdict - 0).
+
+    ``lm`` is a dspy.LM (typically JitteredRetryLM from make_lm with
+    cache=False for live runs). When None, a default LM is built from
+    EvolutionConfig().eval_model.
+    """
+    baseline_output = getattr(baseline_prediction, "output", "") or ""
+    candidate_output = getattr(candidate_prediction, "output", "") or ""
+    if not candidate_output.strip():
+        return -1.0  # an empty candidate output is a clear loss
+    if not baseline_output.strip():
+        return 1.0
+    prompt = _build_judge_prompt(example, baseline_output, candidate_output,
+                                 candidate_first)
+    if lm is None:
+        lm = dspy.LM(EvolutionConfig().eval_model)
+    out = lm(prompt)
+    text = out[0] if isinstance(out, (list, tuple)) and out else out
+    if isinstance(text, dict):
+        text = text.get("text", "")
+    return _parse_pair_verdict(str(text), candidate_first)
