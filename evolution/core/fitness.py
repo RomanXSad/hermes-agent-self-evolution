@@ -342,19 +342,22 @@ def _judge_truncate(text: str, max_chars: int) -> str:
 
 
 def _build_judge_prompt(example, baseline_output: str, candidate_output: str,
-                        candidate_first: bool) -> str:
+                        candidate_first: bool, anti_bias: bool = False) -> str:
     """One-pass pair-judgment prompt.
 
     ``candidate_first=True`` presents the candidate as OUTPUT A and the
     baseline as OUTPUT B; False swaps them. The verdict is always encoded
     candidate-relative, so presentation order cancels at the aggregate.
+    ``anti_bias=True`` (H5, t_5030427b) appends an explicit instruction to
+    judge content only and ignore presentation order — the AB variant
+    tested against this base prompt.
     """
     task_input = _judge_truncate(getattr(example, "task_input", "") or "", 1500)
     expected = _judge_truncate(getattr(example, "expected_behavior", "") or "", 1500)
     base = _judge_truncate(baseline_output, JUDGE_MAX_OUTPUT_CHARS)
     cand = _judge_truncate(candidate_output, JUDGE_MAX_OUTPUT_CHARS)
     a, b = (cand, base) if candidate_first else (base, cand)
-    return (
+    prompt = (
         "You are an impartial judge comparing two responses to the same task.\n\n"
         f"TASK:\n{task_input}\n\n"
         f"EXPECTED BEHAVIOR (rubric):\n{expected}\n\n"
@@ -363,6 +366,14 @@ def _build_judge_prompt(example, baseline_output: str, candidate_output: str,
         "Which output better fulfills the task and expected behavior?\n"
         "Reply with exactly one token: A, B, or TIE."
     )
+    if anti_bias:
+        prompt += (
+            "\n\nIMPORTANT: OUTPUT A and OUTPUT B are presented in RANDOM "
+            "order; their positions carry no information. Judge the CONTENT "
+            "of each output against the task and expected behavior ONLY. "
+            "Never prefer an output because of its position (A or B)."
+        )
+    return prompt
 
 
 def _parse_pair_verdict(text, candidate_first: bool) -> float:
@@ -387,6 +398,23 @@ def _parse_pair_verdict(text, candidate_first: bool) -> float:
     return 1.0 if candidate_won else -1.0
 
 
+def _judge_pair_call(example, baseline_output: str, candidate_output: str, *,
+                     lm, candidate_first: bool, anti_bias: bool = False) -> float:
+    """One raw judge call for a (baseline, candidate) output pair.
+
+    Shared by judge_pair_metric (H4) and judge_consensus_metric (H5):
+    build the prompt for the requested presentation order, call the LM,
+    parse the single-token verdict into +1/0/-1 candidate-relative.
+    """
+    prompt = _build_judge_prompt(example, baseline_output, candidate_output,
+                                 candidate_first, anti_bias=anti_bias)
+    out = lm(prompt)
+    text = out[0] if isinstance(out, (list, tuple)) and out else out
+    if isinstance(text, dict):
+        text = text.get("text", "")
+    return _parse_pair_verdict(str(text), candidate_first)
+
+
 def judge_pair_metric(example, baseline_prediction, candidate_prediction, *,
                       lm=None, candidate_first: bool = False) -> float:
     """LLM-judge PAIR verdict for one holdout example (H4, t_5d182d20).
@@ -408,12 +436,76 @@ def judge_pair_metric(example, baseline_prediction, candidate_prediction, *,
         return -1.0  # an empty candidate output is a clear loss
     if not baseline_output.strip():
         return 1.0
-    prompt = _build_judge_prompt(example, baseline_output, candidate_output,
-                                 candidate_first)
     if lm is None:
         lm = dspy.LM(EvolutionConfig().eval_model)
-    out = lm(prompt)
-    text = out[0] if isinstance(out, (list, tuple)) and out else out
-    if isinstance(text, dict):
-        text = text.get("text", "")
-    return _parse_pair_verdict(str(text), candidate_first)
+    return _judge_pair_call(example, baseline_output, candidate_output,
+                            lm=lm, candidate_first=candidate_first)
+
+
+# ── LLM-judge CONSENSUS pair metric (H5, t_5030427b) ────────────────────
+# H4 verdict (t_5d182d20): the single-call judge pair metric is dominated
+# by PRIMACY bias — 4/6 raw judgments flip with presentation order, ~73%
+# first-position pick, per-order means swing ±0.47, per-example agreement
+# with truth only ~57% (sign-test p≈0.29) → known-good +0.133 < the 2-sigma
+# floor 0.368 at n=30, n≈226 required at the current signal. H5 removes the
+# position component STRUCTURALLY, per example: judge BOTH presentation
+# orders (candidate-first AND baseline-first); verdict = +1 only when both
+# calls prefer the candidate, -1 only when both prefer the baseline, 0
+# (tie) on any disagreement. Expected per-example agreement ~p²/(p²+(1-p)²)
+# ≈ 0.64 at H4's p≈0.57, and the null (identical outputs) collapses toward
+# ties because the position bias produces OPPOSITE verdicts in the two
+# orders.
+JUDGE_CONSENSUS_IMPL_VERSION = "1"
+
+# Experimental raw-pair capture for the H5 driver: judge_consensus_metric
+# appends (candidate_first_verdict, baseline_first_verdict) per example;
+# the driver resets before each phase and derives flip/tie statistics from
+# it. Appends are atomic under the GIL (safe with the holdout thread pool).
+# Not part of the metric contract — removable after H5.
+_JUDGE_CONSENSUS_RAW: list = []
+
+
+def reset_judge_consensus_raw() -> None:
+    """Clear the raw (cand-first, base-first) verdict capture list."""
+    _JUDGE_CONSENSUS_RAW.clear()
+
+
+def judge_consensus_metric_id() -> str:
+    """Identity of the consensus pair metric for reports."""
+    return f"judge-consensus-v{JUDGE_CONSENSUS_IMPL_VERSION}:{JUDGE_MODEL_NAME}"
+
+
+def judge_consensus_metric(example, baseline_prediction, candidate_prediction, *,
+                           lm=None, candidate_first: bool = False,
+                           anti_bias: bool = False) -> float:
+    """H5 consensus pair verdict: judge BOTH presentation orders.
+
+    Drop-in for the evaluate_holdout ``pair_metric`` slot (``candidate_first``
+    is accepted for signature compatibility but IGNORED — both orders are
+    always run). Verdict: +1 only if both calls prefer the candidate, -1
+    only if both prefer the baseline, 0 on any disagreement (the position
+    component cancels per-example: a primacy-biased judge picks the
+    candidate in one order and the baseline in the other → tie).
+
+    ``anti_bias=True`` uses the H5 anti-bias prompt variant (explicit
+    "judge content only, ignore presentation order" instruction) — the
+    AB test vs the H4 base prompt.
+    """
+    baseline_output = getattr(baseline_prediction, "output", "") or ""
+    candidate_output = getattr(candidate_prediction, "output", "") or ""
+    if not candidate_output.strip():
+        return -1.0  # an empty candidate output is a clear loss
+    if not baseline_output.strip():
+        return 1.0
+    if lm is None:
+        lm = dspy.LM(EvolutionConfig().eval_model)
+    v_cf = _judge_pair_call(example, baseline_output, candidate_output, lm=lm,
+                            candidate_first=True, anti_bias=anti_bias)
+    v_bf = _judge_pair_call(example, baseline_output, candidate_output, lm=lm,
+                            candidate_first=False, anti_bias=anti_bias)
+    _JUDGE_CONSENSUS_RAW.append((v_cf, v_bf))
+    if v_cf > 0 and v_bf > 0:
+        return 1.0
+    if v_cf < 0 and v_bf < 0:
+        return -1.0
+    return 0.0
